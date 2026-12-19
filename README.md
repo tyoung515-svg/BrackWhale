@@ -1,4 +1,11 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+# BrackWhale
+
+BrackWhale is a Blackwell inference research fork of [Basalt v0.9.0](https://github.com/jesdga95/basalt/tree/v0.9.0).
+The initial target is Qwen4-35B-A3B on SM120, with NVFP4 expert calibration, speculative decoding and memory placement as the main research areas.
+
+The baseline keeps the upstream executable names, pack format and command line. Build with `cmake --workflow --preset release` and run `bin/basalt --version` from this checkout. The upstream documentation below applies to this baseline. See the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_LICENSES).
+
+## Basalt
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
