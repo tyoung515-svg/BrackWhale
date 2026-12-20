@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/bailing_hybrid/kernels/kda.hpp"
 #include "models/bailing_hybrid/kernels/mla.hpp"
 #include "models/bailing_hybrid/model.hpp"
 #include "basalt/core/graph.hpp"
@@ -10,15 +11,17 @@
 #include <cublas_v2.h>
 #include <initializer_list>
 #include <string_view>
+#include <unordered_map>
 
 namespace basalt::models::bailing_hybrid {
 
 class Session final : public model::ModelSession {
 public:
-    Session(const Model& m, int kv_mode) : m_(m), context_((int) m.context()), kv_mode_(kv_mode) {}
+    Session(const Model& m, int kv_mode)
+        : m_(m), context_((int) m.context()), kv_mode_(kv_mode), draft_on_(m.draft_on()), spec_window_(m.spec_window()) {}
     ~Session() override;
     model::Result init();
-    static size_t workspace_bytes(int context);
+    static size_t workspace_bytes(int context, bool draft_on);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;
@@ -34,6 +37,11 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest&) override;
+    model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
+    model::Result set_history(const int32_t* tokens, int64_t n) override;
+    void set_draft_launch_hook(const std::function<void()>* hook) override { draft_launch_hook_ = hook; }
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
     model::Result prefill_chunk(const model::PrefillRequest&) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result copy_logits(int row, float* out) override;
@@ -41,6 +49,8 @@ public:
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     model::Result set_low_memory(bool low, int64_t& slots) override;
     std::string info_words() const override;
+    int max_window() const override { return draft_on_ ? spec_window_ : 1; }
+    bool copy_drafts() const override { return draft_on_; }
     int max_verify_window() const override { return kWindow; }
     bool window_cold() const override { return cold_; }
     size_t running_bytes() const override { return recurrent_bytes(); }
@@ -71,44 +81,98 @@ private:
         float *logits, *lp;
         int32_t *pick, *tokens, *position;
 
-        size_t layout(int context, core::DeviceArena* arena);
+        size_t layout(int context, bool draft_on, core::DeviceArena* arena);
     } s_{};
 
+    struct DraftControl {
+        int32_t anchor, pos;
+        int32_t ids[kDraftBlock][kDraftDonorK];
+        float probs[kDraftBlock][kDraftDonorK];
+        int32_t hit[kDraftBlock], hint[kDraftBlock];
+    };
+    struct DraftOutput {
+        int32_t ids[kDraftBlock];
+        float conf[kDraftBlock];
+    };
+    struct DraftScratch {
+        float* state_snap;
+        KdaReplay* kda_replay;
+        float *h, *xn, *out, *work, *init_work, *lora_tmp;
+        DraftControl* ctrl;
+        DraftOutput* result;
+        float* route_weights;
+        size_t layout(core::DeviceArena* arena);
+    } d_{};
+
+    // Layer kernels share the packed activation and expert plan on the session stream.
+    // Draft passes read the committed KDA state without advancing it.
+    struct Pass {
+        float *h, *xn, *out, *work;
+        const int32_t* position;
+        bool prompt, drafting;
+        const DraftLayer* lora = nullptr;
+    };
+    struct Step {
+        bool warm = false;
+        core::CapturedGraph graph;
+    };
     model::Result begin(const int32_t* tokens, int n, int64_t pos);
-    model::Result step(bool head);
+    model::Result launch(Step& step, const std::function<void()>& body);
     void forward(int rows, int pos, bool prompt, bool head);
-    void kda(const KdaWeights& w, int index, int rows, bool prompt);
-    void mla(const MlaWeights& w, int index, int rows, int pos, bool prompt);
-    void ffn(const Layer& w, int rows, bool prompt);
-    void experts(const Layer& w, int rows, bool prompt);
+    void layers(Pass p, int first, int end, int rows, int pos, const DraftWeights* draft = nullptr);
+    void kda(const Pass& p, const KdaWeights& w, int index, int rows);
+    void mla(const Pass& p, const MlaWeights& w, int index, int rows, int pos);
+    void ffn(const Pass& p, const Layer& w, int rows, int skip);
+    void experts(const Pass& p, const Layer& w, int rows, int skip);
+    void head(const float* h, int rows, float* logits);
+    void draft_step();
+    void lora(const LoraPair& pair, const float* x, float* y, int in, int out);
     void prompt_pack(const float* input, int rows, int k);
     void prompt_project(const Fp8Matrix& w, float* out, int rows);
     void decode_product(kernels::wgemm::Format fmt, int k, std::initializer_list<kernels::wgemm::Matrix> matrices,
-                        kernels::wgemm::Epilogue epi = kernels::wgemm::Epilogue::Store);
+                        int rows, kernels::wgemm::Epilogue epi = kernels::wgemm::Epilogue::Store);
+    int graph_logits_offset() const { return kWindow + 1 - (draft_on_ ? kDecodeMax : 1); }
     core::HeadRows head_rows() const;
     int cell_format() const { return kv_mode_ == kKvModeNvfp4 ? 5 : kv_mode_ == kKvModeFp8 ? 1 : 3; }
 
     const Model& m_;
     const int context_, kv_mode_;
+    const bool draft_on_;
+    const int spec_window_;
     int64_t next_ = 0;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t blas_ = nullptr;
-    std::unique_ptr<core::DeviceArena> cache_, work_;
+    std::unique_ptr<core::DeviceArena> cache_, work_, draft_arena_;
     float *state_ = nullptr, *rings_ = nullptr, *kv_scales_ = nullptr;
     uint8_t* kv_ = nullptr;
     kernels::NativeExpertLayout layout_;
-    // Every decode window runs one row at a time. Only its output requirements change the captured body.
-    struct Step {
-        bool warm = false;
-        core::CapturedGraph graph;
-    } steps_[2];
+    Step steps_[kDecodeMax + 1], draft_graph_;
     bool cold_ = false;
     int32_t* stage_ = nullptr;
     core::HeadDraws draws_;
     kernels::SamplerParams sampling_;
-    int head_rows_ = 0, history_len_ = 0;
+    int head_rows_ = 0, head_offset_ = 0, history_len_ = 0;
     std::unique_ptr<core::DeviceArena> history_;
     std::vector<void*> draw_buffers_;
+
+    const std::function<void()>* draft_launch_hook_ = nullptr;
+    DraftControl* draft_ctrl_host_ = nullptr;
+    DraftOutput* draft_output_host_ = nullptr;
+    bool draft_pending_ = false, window_valid_ = false;
+    int window_pos_ = 0, window_T_ = 0, committed_len_ = 0;
+    std::vector<int32_t> token_hist_;
+    using Ngram = std::array<int32_t, 4>;
+    struct NgramHash {
+        size_t operator()(const Ngram& key) const {
+            size_t hash = 0;
+            for (int id : key) hash = hash * (kVocab + 1) + (id + 1);
+            return hash;
+        }
+    };
+    std::unordered_map<Ngram, int, NgramHash> last_ngram_;
+    void commit_history(int len);
+    void lookup_hints(DraftControl& ctrl) const;
+    model::Result settle(int keep);
 };
 
 }  // namespace basalt::models::bailing_hybrid

@@ -11,6 +11,8 @@ inline constexpr int kHidden = 1536, kVocab = 157184, kContext = 131072;
 inline constexpr int kEos = 156895, kPad = 156892;
 inline constexpr int kHeads = 16, kDim = 128, kInner = kHeads * kDim;
 inline constexpr int kQuery = 256, kRank = 512, kRope = 64, kCache = kRank + kRope;
+inline constexpr int kDraftBlock = 8, kDraftCoreStart = 4, kDraftRank = 64, kDraftDonorK = 16;
+inline constexpr int kDecodeMax = 1 + kDraftBlock;  // clean anchor followed by masked slots
 inline constexpr int kDense = 4608, kFF = 512, kExperts = 128, kTop = 8;
 inline constexpr int kGroups = 8, kTopGroups = 4, kRouted = (kLayers - 1) * kExperts;
 inline constexpr float kRouteScale = 2.5f, kTheta = 6000000.f, kEps = 1e-6f;

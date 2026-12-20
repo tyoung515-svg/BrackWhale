@@ -1,7 +1,8 @@
 #include "models/bailing_hybrid/session.hpp"
-#include "models/bailing_hybrid/kernels/kda.hpp"
+#include "models/bailing_hybrid/kernels/draft_ops.hpp"
 #include "models/bailing_hybrid/kernels/router_noaux.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -44,6 +45,29 @@ constexpr int kMlaInputs = kQuery + kQWidth + kCache + kHeads + kInner + kHeads 
 constexpr int kMlaPrompt = kMlaInputs + kInner + 2 * kHeads;   // output, running max and denominator
 constexpr int kMlaWork = std::max(kMlaInputs + 2 * kHeads * kRank, kMlaPrompt + (kRank + kRope + 2 * kInner) / 2);
 constexpr int kWork = std::max({kKdaWork, kMlaWork, 2 * kDense, 2 * kTop * kHidden});
+// In addition to the projected inputs, masked MLA keeps absorbed queries, normalized
+// latents, rotated keys and interleaved and split KV.
+constexpr int kDraftMlaWork = kMlaInputs + kHeads * kRank + kCache + 4 * kInner;
+static_assert(kDecodeMax <= wg::kRows && kDecodeMax * kTop <= bk::kPlanMaxPairs);
+
+struct ArenaLayout {
+    core::DeviceArena* arena;
+    size_t bytes = 0;
+    template<class T> void operator()(T*& p, size_t count) {
+        const size_t n = count * sizeof(T);
+        bytes = ((bytes + 255) & ~size_t(255)) + n;
+        p = arena ? static_cast<T*>(arena->alloc(n)) : nullptr;
+    }
+};
+
+void copy_device(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
+    const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+    if (status != cudaSuccess) throw core::CudaError(cudaGetErrorString(status), status);
+}
+
+LoraProjection projection(const LoraPair& pair, float* y, int out) {
+    return {pair.A, pair.B, y, out};
+}
 
 wg::Matrix fp8_matrix(const Fp8Matrix& w, float* y) {
     wg::Matrix m{w.codes, w.rows, nullptr, y, w.rows};
@@ -56,7 +80,7 @@ wg::Matrix bf16_matrix(const uint16_t* w, int n, float* y) {
 }
 
 // Each decode product finishes before the next uses its split sums and tickets.
-wg::Workspace window_workspace() {
+wg::Workspace window_workspace(bool draft_on) {
     wg::Workspace ws;
     auto need = [&](wg::Format fmt, int k, std::initializer_list<int> widths, wg::Epilogue epi = wg::Epilogue::Store) {
         wg::Call c;
@@ -74,6 +98,10 @@ wg::Workspace window_workspace() {
     need(wg::Format::F8, kHidden, {kInner, kInner});
     need(wg::Format::F8, kInner, {kHidden}, wg::Epilogue::Add);
     need(wg::Format::Bf16, kHidden, {kQuery, kCache});
+    if (draft_on) {
+        need(wg::Format::Bf16, kHidden, {kHeads});
+        need(wg::Format::Bf16, kRank, {2 * kInner});
+    }
     need(wg::Format::Bf16, kQuery, {kQWidth});
     need(wg::Format::Bf16, kInner, {kHidden}, wg::Epilogue::Add);
     need(wg::Format::F8, kHidden, {kDense, kDense});
@@ -209,14 +237,9 @@ struct ScopedProf {
 
 }  // namespace
 
-size_t Session::Scratch::layout(int context, core::DeviceArena* arena) {
-    const int rows = std::min(context, kChunk), pairs = rows * kTop;
-    size_t bytes = 0;
-    auto take = [&]<class T>(T*& p, size_t count) {
-        const size_t n = count * sizeof(T);
-        bytes = ((bytes + 255) & ~size_t(255)) + n;
-        p = arena ? static_cast<T*>(arena->alloc(n)) : nullptr;
-    };
+size_t Session::Scratch::layout(int context, bool draft_on, core::DeviceArena* arena) {
+    const int rows = std::max(kDecodeMax, std::min(context, kChunk)), pairs = rows * kTop;
+    ArenaLayout take{arena};
     take(h, rows * kHidden);
     take(xn, rows * kHidden);
     take(out, rows * kHidden);
@@ -230,24 +253,25 @@ size_t Session::Scratch::layout(int context, core::DeviceArena* arena) {
     kv_expanded_bf16 = work ? k_rope_f16 + keys * kRope : nullptr;
     static_assert(kDense >= 2 * kInner);   // FP8 FFN rows or BF16 attention rows
     take(act, std::max(wg::act_bytes(kDense), (size_t) rows * kDense));
-    ws = window_workspace();
+    ws = window_workspace(draft_on);
     take(ws.partial, ws.partial_floats);
     take(ws.tickets, ws.tickets_n);
     take(scales, rows);
-    take(attention, mla_decode_workspace_bytes(1, kHeads, kRank, kSplits));
+    take(attention, std::max(mla_decode_workspace_bytes(kDecodeMax, kHeads, kRank, kSplits),
+                             draft_on ? mla_draft_workspace_bytes(kDraftBlock, kHeads, kRank, kSplits) : size_t(0)));
     take(router, rows * kExperts);
     take(weights, pairs);
     take(ids, pairs);
     take(tok, pairs);
     take(dst, pairs);
     take(exp, pairs);
-    take(bounds, kExperts + 1);
+    take(bounds, std::max(kExperts + 1, kDecodeMax * kTop + 2));
     take(tile, kExperts + 1);
     take(block, kExperts + 1);
     take(block_gate, kExperts + 1);
     take(groups, 1);
-    take(ptr, kTop);
-    take(xh, kHidden);
+    take(ptr, kDecodeMax * kTop);
+    take(xh, kDecodeMax * kHidden);
     take(intermediate, pairs * kFF);
     take(a4x, fp4::token_bytes(rows, kHidden));
     take(a4h, fp4::a4_bytes(pairs, kFF, kExperts));
@@ -256,12 +280,31 @@ size_t Session::Scratch::layout(int context, core::DeviceArena* arena) {
     take(logits, (kWindow + 1) * kVocab);
     take(lp, bk::row_logprobs_scratch_floats(kWindow, kVocab) + kWindow * bk::kLogprobStride);
     take(pick, kWindow);
-    take(tokens, std::max(rows, 2));
-    position = tokens ? tokens + 1 : nullptr;   // decode stages one token and its position together
-    return bytes;
+    take(tokens, kChunk);
+    take(position, 1);
+    return take.bytes;
 }
 
-size_t Session::workspace_bytes(int context) { return Scratch{}.layout(context, nullptr); }
+size_t Session::DraftScratch::layout(core::DeviceArena* arena) {
+    ArenaLayout take{arena};
+    take(state_snap, recurrent_bytes() / sizeof(float));
+    take(kda_replay, kKdaLayers);
+    take(h, kDecodeMax * kHidden);
+    take(xn, kDecodeMax * kHidden);
+    take(out, kDecodeMax * kHidden);
+    take(work, kDecodeMax * std::max(kWork, kDraftMlaWork));
+    take(init_work, draft_init_workspace_floats(kDraftBlock, kHidden));
+    take(lora_tmp, kMaxLoraProjections * kDraftBlock * kDraftRank);
+    take(ctrl, 1);
+    take(result, 1);
+    take(route_weights, kTop);
+    return take.bytes;
+}
+
+size_t Session::workspace_bytes(int context, bool draft_on) {
+    return core::cuda_malloc_bytes(Scratch{}.layout(context, draft_on, nullptr)) +
+           (draft_on ? core::cuda_malloc_bytes(DraftScratch{}.layout(nullptr)) : 0);
+}
 
 model::Result Session::init() {
     layout_ = bk::native_expert_layout(kNvfp4, kNvfp4, kHidden, kFF);
@@ -270,6 +313,9 @@ model::Result Session::init() {
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaMallocHost(&stage_, 3 * kWindow * sizeof(int32_t)) != cudaSuccess)
         return fail("cannot create the decode stream or staging buffer");
+    if (draft_on_ && (cudaMallocHost(&draft_ctrl_host_, sizeof(DraftControl)) != cudaSuccess ||
+                      cudaMallocHost(&draft_output_host_, sizeof(DraftOutput)) != cudaSuccess))
+        return fail("cannot allocate draft staging buffers");
     if (cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas_, stream_) != CUBLAS_STATUS_SUCCESS)
         return fail("cannot initialize cuBLAS for prefill");
     try {
@@ -279,8 +325,17 @@ model::Result Session::init() {
         rings_ = state_ + kKdaLayers * kState;
         kv_ = static_cast<uint8_t*>(cache_->alloc(cells * row_bytes(kv_mode_)));
         if (kv_mode_ == kKvModeFp8) kv_scales_ = static_cast<float*>(cache_->alloc(cells * sizeof(float), alignof(float)));
-        work_ = std::make_unique<core::DeviceArena>(workspace_bytes(context_), m_.device());
-        s_.layout(context_, work_.get());
+        size_t bytes = workspace_bytes(context_, draft_on_);
+        if (draft_on_) {
+            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr));
+            draft_arena_ = std::make_unique<core::DeviceArena>(draft_bytes, m_.device());
+            d_.layout(draft_arena_.get());
+            bytes -= draft_bytes;
+            if (cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
+                return fail("cannot initialize the draft anchor state");
+        }
+        work_ = std::make_unique<core::DeviceArena>(bytes, m_.device());
+        s_.layout(context_, draft_on_, work_.get());
         if (s_.ws.tickets_n && cudaMemsetAsync(s_.ws.tickets, 0, s_.ws.tickets_n * sizeof(int32_t), stream_) != cudaSuccess)
             return fail("cannot clear split-K tickets");
     } catch (const core::CudaError& e) {
@@ -299,9 +354,12 @@ Session::~Session() {
     if (g_prof.enabled && g_prof.dec_calls > 0) g_prof.report_and_reset(g_prof.last_pos);
     if (stream_) cudaStreamSynchronize(stream_);
     for (auto& step : steps_) step.graph = {};
+    draft_graph_.graph = {};
     if (blas_) cublasDestroy(blas_);
     for (auto* p : draw_buffers_) cudaFree(p);
     if (stage_) cudaFreeHost(stage_);
+    if (draft_ctrl_host_) cudaFreeHost(draft_ctrl_host_);
+    if (draft_output_host_) cudaFreeHost(draft_output_host_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -313,53 +371,76 @@ void Session::prompt_project(const Fp8Matrix& w, float* out, int rows) {
     bk::fp8_a8_gemm_f32({s_.act, s_.scales, w.codes, w.w_scales_bf16, w.rows, w.k, rows}, out, stream_);
 }
 
-void Session::decode_product(wg::Format fmt, int k, std::initializer_list<wg::Matrix> matrices, wg::Epilogue epi) {
+void Session::decode_product(wg::Format fmt, int k, std::initializer_list<wg::Matrix> matrices, int rows, wg::Epilogue epi) {
     wg::Call c;
     c.fmt = fmt;
     c.K = k;
     c.n = (int) matrices.size();
     std::copy(matrices.begin(), matrices.end(), c.m);
     c.epi = epi;
-    wg::gemm(c, s_.act, 1, s_.ws, stream_);
+    wg::gemm(c, s_.act, rows, s_.ws, stream_);
 }
 
-void Session::kda(const KdaWeights& w, int index, int rows, bool prompt) {
+void Session::lora(const LoraPair& pair, const float* x, float* y, int in, int out) {
+    lora_add_multi_bf16(x, in, {projection(pair, y, out)}, d_.lora_tmp, stream_);
+}
+
+void Session::kda(const Pass& p, const KdaWeights& w, int index, int rows) {
+    const bool prompt = p.prompt;
     const int n = rows * kInner;
-    float *q = s_.work, *k = q + n, *v = k + n, *f = v + n, *z = f + n;
+    float *q = p.work, *k = q + n, *v = k + n, *f = v + n, *z = f + n;
     float *qt = z + n, *kt = qt + n, *vt = kt + n, *decay = vt + n;
     float *scan = decay + n, *norm = scan + n, *b = norm + n, *beta = b + rows * kHeads;
     float* conv = rings_ + index * 3 * kRing;
     {
         ScopedProf _p(kProfKdaProj, prompt, stream_);
         if (prompt) {
-            prompt_pack(s_.xn, rows, kHidden);
+            prompt_pack(p.xn, rows, kHidden);
             prompt_project(w.q, q, rows);
             prompt_project(w.k, k, rows);
             prompt_project(w.v, v, rows);
             prompt_project(w.f, f, rows);
             prompt_project(w.g, z, rows);
         } else {
-            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.q, q), fp8_matrix(w.k, k), fp8_matrix(w.v, v)});
-            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.f, f), fp8_matrix(w.g, z)});
+            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.q, q), fp8_matrix(w.k, k), fp8_matrix(w.v, v)}, rows);
+            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.f, f), fp8_matrix(w.g, z)}, rows);
+            if (const auto* a = p.lora) {
+                const auto mask = [](const LoraPair& pair, float* y) {
+                    return projection(pair, y + kInner, kInner);
+                };
+                lora_add_multi_bf16(p.xn + kHidden, kHidden,
+                                    {mask(a->kda_q, q), mask(a->kda_k, k), mask(a->kda_v, v),
+                                     mask(a->kda_f, f), mask(a->kda_g, z)}, d_.lora_tmp, stream_);
+            }
         }
     }
     {
         ScopedProf _p(kProfKdaB, prompt, stream_);
         if (prompt) {
-            bk::to_bf16(s_.xn, s_.act_bf16(), rows * kHidden, stream_);
+            bk::to_bf16(p.xn, s_.act_bf16(), rows * kHidden, stream_);
             prompt_gemm(blas_, s_.act_bf16(), w.b, b, rows, kHeads, kHidden);
         } else {
-            bk::bf16_gemv_fp32_mmvf(s_.xn, w.b, b, kHidden, kHeads, stream_);
+            decode_product(wg::Format::Bf16, kHidden, {bf16_matrix(w.b, kHeads, b)}, rows);
         }
     }
     {
         ScopedProf _p(kProfKdaFront, prompt, stream_);
         kda_front(q, k, v, f, b, w.q_conv, w.k_conv, w.v_conv, w.a_neg, w.dt_bias,
-                  conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta, rows, kHeads, kDim, 1, stream_);
+                  conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta,
+                  rows, kHeads, kDim, !p.drafting, stream_);
     }
     {
         ScopedProf _p(kProfKdaScan, prompt, stream_);
-        kda_scan(state_ + index * kState, qt, kt, vt, decay, beta, scan, rows, kHeads, kDim, kDim, stream_);
+        float* state = state_ + index * kState;
+        // The anchor and masks form one causal sequence within this layer.
+        if (p.drafting) kda_draft_scan(state, qt, kt, vt, decay, beta, scan, p.lora != nullptr, stream_);
+        else kda_scan(state, qt, kt, vt, decay, beta, scan, rows, kHeads, kDim, kDim, stream_);
+    }
+    if (draft_on_ && !p.drafting && !prompt && rows > 1) {
+        auto& r = d_.kda_replay[index];
+        copy_device(r.raw, q, 3 * n * sizeof(float), stream_);
+        copy_device(r.front, qt, 4 * n * sizeof(float), stream_);
+        copy_device(r.beta, beta, rows * kHeads * sizeof(float), stream_);
     }
     {
         ScopedProf _p(kProfKdaNorm, prompt, stream_);
@@ -369,20 +450,23 @@ void Session::kda(const KdaWeights& w, int index, int rows, bool prompt) {
         ScopedProf _p(kProfKdaO, prompt, stream_);
         if (prompt) {
             prompt_pack(norm, rows, kInner);
-            prompt_project(w.o, s_.out, rows);
+            prompt_project(w.o, p.out, rows);
         } else {
-            wg::pack(norm, kInner, kInner, 1, s_.act, stream_);
-            decode_product(wg::Format::F8, kInner, {fp8_matrix(w.o, s_.h)}, wg::Epilogue::Add);
+            wg::pack(norm, kInner, kInner, rows, s_.act, stream_);
+            decode_product(wg::Format::F8, kInner, {fp8_matrix(w.o, p.h)}, rows, wg::Epilogue::Add);
+            if (p.lora) lora(p.lora->kda_o, norm + kInner, p.h + kHidden, kInner, kHidden);
         }
     }
 }
 
-void Session::mla(const MlaWeights& w, int index, int rows, int pos, bool prompt) {
+void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int pos) {
+    const bool prompt = p.prompt;
+    const int clean = p.lora ? 1 : rows;
     const float scale = 1.f / std::sqrt(float(kDim + kRope));
     const size_t start = (size_t) index * context_;
     uint8_t* cache = kv_ + start * row_bytes(kv_mode_);
     float* scales = kv_scales_ ? kv_scales_ + start : nullptr;
-    float *qa = s_.work, *q = qa + rows * kQuery;
+    float *qa = p.work, *q = qa + rows * kQuery;
     float *kv = q + rows * kQWidth, *gate = kv + rows * kCache, *nope = gate + rows * kHeads;
     float *rope = nope + rows * kInner, *scratch = rope + rows * kHeads * kRope;
     {
@@ -392,17 +476,24 @@ void Session::mla(const MlaWeights& w, int index, int rows, int pos, bool prompt
             prompt_gemm(blas_, s_.act_bf16(), w.kv_a, kv, rows, kCache, kHidden);
             prompt_gemm(blas_, s_.act_bf16(), w.gate, gate, rows, kHeads, kHidden);
         } else {
-            decode_product(wg::Format::Bf16, kHidden, {bf16_matrix(w.q_a, kQuery, qa), bf16_matrix(w.kv_a, kCache, kv)});
-            bk::bf16_gemv_fp32_mmvf(s_.xn, w.gate, gate, kHidden, kHeads, stream_);
+            decode_product(wg::Format::Bf16, kHidden, {bf16_matrix(w.q_a, kQuery, qa), bf16_matrix(w.kv_a, kCache, kv)}, rows);
+            decode_product(wg::Format::Bf16, kHidden, {bf16_matrix(w.gate, kHeads, gate)}, rows);
+            if (p.lora) {
+                lora_add_multi_bf16(p.xn + kHidden, kHidden,
+                                    {projection(p.lora->mla_q_a, qa + kQuery, kQuery),
+                                     projection(p.lora->mla_kv_a, kv + kCache, kCache)}, d_.lora_tmp, stream_);
+            }
         }
-        wg::norm_pack(qa, w.q_norm, kEps, kQuery, rows, s_.act, nullptr, stream_);
+        float* qa_norm = p.lora ? scratch : nullptr;
+        wg::norm_pack(qa, w.q_norm, kEps, kQuery, rows, s_.act, qa_norm, stream_);
         if (prompt) prompt_gemm(blas_, s_.act_bf16(), w.q_b, q, rows, kQWidth, kQuery);
-        else decode_product(wg::Format::Bf16, kQuery, {bf16_matrix(w.q_b, kQWidth, q)});
+        else decode_product(wg::Format::Bf16, kQuery, {bf16_matrix(w.q_b, kQWidth, q)}, rows);
+        if (p.lora) lora(p.lora->mla_q_b, qa_norm + kQuery, q + kQWidth, kQuery, kQWidth);
     }
     {
         ScopedProf _p(kProfMlaPrep, prompt, stream_);
-        mla_prepare_kv_and_rope(q, kv, w.kv_norm, cache, scales, nope, rope, prompt ? nullptr : s_.position,
-                                pos, context_, rows, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_);
+        mla_prepare_kv_and_rope(q, kv, w.kv_norm, cache, scales, nope, rope, p.position,
+                                pos, context_, clean, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_);
     }
     // Prefill keeps the query live for every chunk. Decode can reuse its space after absorption.
     float* value = prompt ? scratch : nope;
@@ -426,55 +517,80 @@ void Session::mla(const MlaWeights& w, int index, int rows, int pos, bool prompt
                                         kHeads, scale, value, m_acc, l_acc, k0 == 0, k0 + count == end, stream_);
             }
         }
+    } else if (p.lora) {
+        // Both the anchor and the masks see the cache through the anchor.
+        // Only masks also attend to the uncompressed masked block.
+        constexpr int B = kDraftBlock;
+        float *ckv = scratch + rows * kHeads * kRank, *kr = ckv + B * kRank;
+        float *kvb = kr + B * kRope, *kb = kvb + B * 2 * kInner, *vb = kb + B * kInner;
+        {
+            ScopedProf _p(kProfMlaPrep, false, stream_);
+            mla_prepare_draft_qkv(q + kQWidth, kv + kCache, w.kv_norm, nope + kInner, rope + kHeads * kRope,
+                                  ckv, kr, p.position, 0, B, kHeads, kRank, kDim, kRope, kEps, kTheta, stream_);
+            mla_absorb_q(nope, w.uk, scratch, rows, kHeads, kDim, kRank, stream_);
+            wg::pack(ckv, kRank, kRank, B, s_.act, stream_);
+            decode_product(wg::Format::Bf16, kRank, {bf16_matrix(m_.kv_b(index), 2 * kInner, kvb)}, B);
+            lora(p.lora->mla_kv_b, ckv, kvb, kRank, 2 * kInner);
+            mla_deinterleave_kv_b(kvb, kb, vb, B, kHeads, kDim, kDim, stream_);
+        }
+        ScopedProf _p(kProfMlaAttend, false, stream_);
+        mla_draft_attend(scratch, nope, rope, kb, kr, vb, w.uv, cache, scales, p.position, 0, context_, B,
+                         kHeads, kRank, kDim, kRope, kDim, scale, kv_mode_, s_.attention, kSplits, value, stream_);
     } else {
-        float *abs = scratch, *latent = abs + rows * kHeads * kRank;
+        float *abs = scratch, *latent = abs + clean * kHeads * kRank;
         {
             ScopedProf _p(kProfMlaAbsQ, false, stream_);
-            mla_absorb_q(nope, w.uk, abs, rows, kHeads, kDim, kRank, stream_);
+            mla_absorb_q(nope, w.uk, abs, clean, kHeads, kDim, kRank, stream_);
         }
         {
             ScopedProf _p(kProfMlaAttend, false, stream_);
-            mla_decode_attend(abs, rope, cache, scales, s_.position, 0, context_, rows, kHeads, kRank, kRope,
+            mla_decode_attend(abs, rope, cache, scales, p.position, 0, context_, clean, kHeads, kRank, kRope,
                               scale, kv_mode_, s_.attention, kSplits, latent, stream_);
         }
         {
             ScopedProf _p(kProfMlaProjV, false, stream_);
-            mla_project_v(latent, w.uv, value, rows, kHeads, kDim, kRank, stream_);
+            mla_project_v(latent, w.uv, value, clean, kHeads, kDim, kRank, stream_);
         }
     }
     {
         ScopedProf _p(kProfMlaO, prompt, stream_);
         mla_head_gate(value, gate, rows, kHeads, kDim, stream_);
         wg::pack(value, kInner, kInner, rows, s_.act, stream_);
-        if (prompt) prompt_gemm(blas_, s_.act_bf16(), w.o, s_.out, rows, kHidden, kInner);
-        else decode_product(wg::Format::Bf16, kInner, {bf16_matrix(w.o, kHidden, s_.h)}, wg::Epilogue::Add);
+        if (prompt) prompt_gemm(blas_, s_.act_bf16(), w.o, p.out, rows, kHidden, kInner);
+        else decode_product(wg::Format::Bf16, kInner, {bf16_matrix(w.o, kHidden, p.h)}, rows, wg::Epilogue::Add);
+        if (p.lora) lora(p.lora->mla_dense, value + kInner, p.h + kHidden, kInner, kHidden);
     }
 }
 
-void Session::experts(const Layer& w, int rows, bool prompt) {
+void Session::experts(const Pass& p, const Layer& w, int rows, int skip) {
+    const bool prompt = p.prompt;
     const int pairs = rows * kTop;
     {
         ScopedProf _p(kProfMoeRouter, prompt, stream_);
+        const int routes = p.lora ? 1 : rows;
+        float* router = s_.router;
+        int32_t* ids = s_.ids;
+        float* weights = p.lora ? d_.route_weights : s_.weights;
         if (prompt) {
-            prompt_gemm(blas_, s_.xn, w.router, s_.router, rows, kExperts, kHidden);
+            prompt_gemm(blas_, p.xn, w.router, router, rows, kExperts, kHidden);
         } else {
             bk::RouterArgs args;
             args.n_expert = kExperts;
             args.n_embd = kHidden;
             args.k = kTop;
-            bk::router_logits(s_.xn, w.router, rows, args, s_.router, stream_);
+            bk::router_logits(p.xn, w.router, routes, args, router, stream_);
         }
-        router_noaux_tc(s_.router, w.bias, s_.ids, s_.weights, rows, kExperts, kGroups, kTopGroups, kTop, true,
+        router_noaux_tc(router, w.bias, ids, weights, routes, kExperts, kGroups, kTopGroups, kTop, true,
                         kRouteScale, stream_);
     }
-    float* routed = s_.work;
+    float* routed = p.work;
     {
         ScopedProf _p(kProfMoeExperts, prompt, stream_);
         if (prompt) {
             static_assert(kExperts <= fp4::kMaxBatch);
             moe::group(s_.ids, rows, kTop, kExperts, s_.bounds, s_.tok, s_.dst, s_.exp, stream_);
             fp4::plan_blocks(s_.bounds, kExperts, s_.tile, s_.block, stream_, s_.block_gate);
-            fp4::quantize_tokens(s_.xn, rows, kHidden, kHidden, s_.a4x, s_.gsx, stream_);
+            fp4::quantize_tokens(p.xn, rows, kHidden, kHidden, s_.a4x, s_.gsx, stream_);
             fp4::Batch batch;
             batch.n = kExperts;
             for (int e = 0; e < kExperts; ++e) batch.blob[e] = w.experts + e * kBlob;
@@ -499,76 +615,110 @@ void Session::experts(const Layer& w, int rows, bool prompt) {
             // run_batch returns expert order. The weights and combine use token-major top-k order.
             bk::scatter_rows_f32(batch.dm, routed, s_.dst, pairs, kHidden, stream_);
         } else {
-            bk::moe_plan(s_.ids, rows, kTop, kExperts, w.expert_ptrs, s_.ptr, s_.bounds, s_.groups, s_.dst, s_.tok, stream_);
             const moe::TilePlan plan{s_.ptr, s_.bounds, s_.groups, s_.dst, s_.tok, pairs};
-            moe::rows_xh(layout_, s_.xn, rows, s_.xh, nullptr, nullptr, 0, stream_);
-            moe::gate_up_layout(layout_, kExperts, plan, s_.xh, s_.intermediate, stream_);
-            moe::down_layout(layout_, kExperts, plan, s_.intermediate, routed, stream_);
+            if (p.lora) {
+                // The anchor selected exactly kTop groups. Build their entries directly
+                // and bound the tile grid by the groups present in this block.
+                draft_route(s_.ids, d_.route_weights, w.expert_ptrs, rows, kTop, s_.ptr, s_.bounds, s_.groups,
+                            s_.dst, s_.tok, s_.weights, stream_);
+                const moe::Experts e{w.experts, kBlob, kTop, kHidden, kFF, kNvfp4};
+                moe::gate_up_tile(e, plan, p.xn + skip * kHidden, rows, s_.xh, s_.intermediate, stream_);
+                moe::down_tile(e, plan, s_.intermediate, routed, stream_);
+            } else {
+                bk::moe_plan(s_.ids, rows, kTop, kExperts, w.expert_ptrs, s_.ptr, s_.bounds, s_.groups, s_.dst, s_.tok, stream_);
+                moe::rows_xh(layout_, p.xn, rows, s_.xh, nullptr, nullptr, 0, stream_);
+                moe::gate_up_layout(layout_, kExperts, plan, s_.xh, s_.intermediate, stream_);
+                moe::down_layout(layout_, kExperts, plan, s_.intermediate, routed, stream_);
+            }
         }
-        moe_combine_unweighted_shared_f32(s_.h, routed, s_.weights, s_.out, rows, kTop, kHidden, stream_);
+        moe_combine_unweighted_shared_f32(p.h + skip * kHidden, routed, s_.weights, p.out, rows, kTop, kHidden, stream_);
     }
 }
 
-void Session::ffn(const Layer& w, int rows, bool prompt) {
+void Session::ffn(const Pass& p, const Layer& w, int rows, int skip) {
+    const bool prompt = p.prompt;
     const int width = w.gate.rows;
-    float *gate = s_.work, *up = gate + rows * width;
+    float *gate = p.work, *up = gate + rows * width;
     {
         ScopedProf _p(w.experts ? kProfFfnShared : kProfFfnL0, prompt, stream_);
         if (prompt) {
-            prompt_pack(s_.xn, rows, kHidden);
+            prompt_pack(p.xn, rows, kHidden);
             prompt_project(w.gate, gate, rows);
             prompt_project(w.up, up, rows);
             bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, rows, width, width, stream_);
             prompt_pack(gate, rows, width);
-            prompt_project(w.down, s_.out, rows);
+            prompt_project(w.down, p.out, rows);
         } else {
-            // The window SwiGLU epilogue requires NVFP4. Pack the two scaled FP8 products in one pass.
-            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.gate, gate), fp8_matrix(w.up, up)});
-            bk::swiglu_bf16(gate, up, s_.act, 1, width, width, stream_);
-            decode_product(wg::Format::F8, width, {fp8_matrix(w.down, w.experts ? s_.out : s_.h)},
+            const int mask = 1 - skip;
+            if (skip) wg::pack(p.xn + kHidden, kHidden, kHidden, rows, s_.act, stream_);
+            decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.gate, gate), fp8_matrix(w.up, up)}, rows);
+            if (p.lora) {
+                lora_add_multi_bf16(p.xn + kHidden, kHidden,
+                                    {projection(p.lora->sh_gate, gate + mask * width, width),
+                                     projection(p.lora->sh_up, up + mask * width, width)}, d_.lora_tmp, stream_);
+                draft_swiglu(gate, up, s_.act_bf16(), rows * width, stream_);
+            } else {
+                bk::swiglu_bf16(gate, up, s_.act, rows, width, width, stream_);
+            }
+            decode_product(wg::Format::F8, width, {fp8_matrix(w.down, w.experts ? p.out : p.h)}, rows,
                            w.experts ? wg::Epilogue::Store : wg::Epilogue::Add);
+            if (p.lora) lora(p.lora->sh_down, gate + mask * width, p.out + mask * kHidden, width, kHidden);
         }
     }
-    if (w.experts) experts(w, rows, prompt);
+    if (w.experts) experts(p, w, rows, skip);
     else if (prompt) {
         ScopedProf _p(kProfNormAdd, prompt, stream_);
-        bk::add_inplace(s_.h, s_.out, rows * kHidden, stream_);
+        bk::add_inplace(p.h, p.out, rows * kHidden, stream_);
     }
 }
 
-void Session::forward(int rows, int pos, bool prompt, bool head) {
-    // Both the warm step and graph capture start after the token upload.
-    const bk::PdlScope pdl(!prompt, /*first_plain=*/true);
-    g_prof.active = g_prof.enabled && (prompt || !m_.capture());
-    const auto& w = m_.weights();
-    {
-        ScopedProf _p(kProfEmbed, prompt, stream_);
-        bk::iq_embed_rows(kBf16, w.embedding, kHidden * sizeof(uint16_t), s_.tokens, rows, kHidden, s_.h, stream_);
-    }
-    for (int i = 0; i < kLayers; ++i) {
-        const auto& l = w.layers[i];
+void Session::layers(Pass p, int first, int end, int rows, int pos, const DraftWeights* draft) {
+    const bool prompt = p.prompt;
+    for (int i = first; i < end; ++i) {
+        const auto& l = m_.weights().layers[i];
+        p.lora = draft ? &draft->layers[i] : nullptr;
         {
             ScopedProf _p(kProfNormAdd, prompt, stream_);
-            if (prompt && !is_mla(i)) bk::rms_norm_rows(s_.h, l.attn_norm, rows, kHidden, kEps, s_.xn, stream_);
-            else wg::norm_pack(s_.h, l.attn_norm, kEps, kHidden, rows, s_.act, prompt ? nullptr : s_.xn, stream_);
+            if (prompt && !is_mla(i)) bk::rms_norm_rows(p.h, l.attn_norm, rows, kHidden, kEps, p.xn, stream_);
+            else wg::norm_pack(p.h, l.attn_norm, kEps, kHidden, rows, s_.act, prompt ? nullptr : p.xn, stream_);
         }
-        if (is_mla(i)) mla(l.mla, i / kPeriod, rows, pos, prompt);
-        else kda(l.kda, i - i / kPeriod, rows, prompt);
+        if (is_mla(i)) mla(p, l.mla, i / kPeriod, rows, pos);
+        else kda(p, l.kda, i - i / kPeriod, rows);
         {
             ScopedProf _p(kProfNormAdd, prompt, stream_);
             if (prompt) {
-                bk::add_inplace(s_.h, s_.out, rows * kHidden, stream_);
-                bk::rms_norm_rows(s_.h, l.ffn_norm, rows, kHidden, kEps, s_.xn, stream_);
+                bk::add_inplace(p.h, p.out, rows * kHidden, stream_);
+                bk::rms_norm_rows(p.h, l.ffn_norm, rows, kHidden, kEps, p.xn, stream_);
             } else {
-                wg::norm_pack(s_.h, l.ffn_norm, kEps, kHidden, 1, s_.act, s_.xn, stream_);
+                wg::norm_pack(p.h, l.ffn_norm, kEps, kHidden, rows, s_.act, p.xn, stream_);
             }
         }
-        ffn(l, rows, prompt);
+        // The last draft layer still routes on the anchor but only the masks need its FFN output.
+        const int skip = draft && i == kLayers - 1;
+        ffn(p, l, rows - skip, skip);
     }
-    if (head) {
+}
+
+void Session::head(const float* h, int rows, float* logits) {
+    const auto& w = m_.weights();
+    wg::norm_pack(h, w.output_norm, kEps, kHidden, rows, s_.act, nullptr, stream_);
+    decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.output, logits)}, rows);
+}
+
+void Session::forward(int rows, int pos, bool prompt, bool want_head) {
+    const bk::PdlScope pdl(!prompt, /*first_plain=*/true);
+    g_prof.active = g_prof.enabled && (prompt || !m_.capture());
+    if (draft_on_ && !prompt && rows > 1) copy_device(d_.state_snap, state_, recurrent_bytes(), stream_);
+    {
+        ScopedProf _p(kProfEmbed, prompt, stream_);
+        bk::iq_embed_rows(kBf16, m_.weights().embedding, kHidden * sizeof(uint16_t), s_.tokens, rows, kHidden, s_.h, stream_);
+    }
+    layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false},
+           0, kLayers, rows, pos);
+    if (want_head) {
         ScopedProf _p(kProfLmHead, prompt, stream_);
-        wg::norm_pack(s_.h, w.output_norm, kEps, kHidden, 1, s_.act, nullptr, stream_);
-        decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.output, s_.logits)});
+        // A width has one captured head. Tail-only draws select its last row outside the graph.
+        head(s_.h, rows, s_.logits + graph_logits_offset() * kVocab);
     }
     if (g_prof.active) {
         if (prompt) g_prof.report_and_reset(pos, rows);
@@ -582,11 +732,17 @@ void Session::forward(int rows, int pos, bool prompt, bool head) {
 model::Result Session::begin(const int32_t* tokens, int n, int64_t pos) {
     if (!tokens || n < 1) return fail("empty token window");
     if (pos < 0 || pos > context_ - n) return {model::Status::Refused, "bailing_hybrid: window outside the context"};
-    if (pos && pos != next_) return fail("position does not match the recurrent state");
     for (int i = 0; i < n; ++i)
         if (tokens[i] < 0 || tokens[i] >= kVocab) return fail("token outside the vocabulary");
+    if (pos && pos != next_) {
+        if (!window_valid_ || pos < window_pos_ || pos > next_) return fail("position does not match the recurrent state");
+        if (auto result = settle((int) pos - window_pos_); !result.ok()) return result;
+    }
     if (!pos && cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
         return fail("cannot reset KDA state and convolution rings");
+    if (draft_on_) commit_history((int) pos);
+    window_valid_ = false;
+    window_T_ = 0;
     next_ = pos;
     head_rows_ = 0;
     return {};
@@ -606,6 +762,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
             return fail("prefill failed");
+        if (draft_on_) {
+            token_hist_.insert(token_hist_.end(), r.tokens + done, r.tokens + done + rows);
+            commit_history((int) next_ + rows);
+        }
         done += rows;
         next_ += rows;
         if (r.progress) r.progress(done);
@@ -613,15 +773,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
-model::Result Session::step(bool head) {
-    auto& s = steps_[head ? 1 : 0];
+model::Result Session::launch(Step& s, const std::function<void()>& body) {
     std::string err;
     const bool graph = m_.capture() && s.warm;
     if (!graph || !s.graph.valid()) {
-        cold_ = cold_ || !s.warm || graph;
+        cold_ = true;
         if (graph && !s.graph.begin(stream_, err)) return fail(err);
         try {
-            forward(1, 0, false, head);
+            body();
         } catch (const std::exception& e) {
             // A failed launch must leave the stream outside capture for cleanup.
             if (graph) {
@@ -646,7 +805,7 @@ model::Result Session::step(bool head) {
 
 core::HeadRows Session::head_rows() const {
     const int32_t* history = history_len_ ? static_cast<const int32_t*>(history_->base()) : nullptr;
-    return {s_.logits + (head_rows_ > 1 ? kVocab : 0), stream_, history, history_len_};
+    return {s_.logits + head_offset_ * kVocab, stream_, history, history_len_};
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -671,22 +830,32 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         bk::sampler_list_len(sampling_.top_k, kVocab) > bk::kSamplerNarrowMax && !bk::sampler_wide_reserve(kVocab, stream_))
         return fail("cannot allocate the wide sampler");
 
-    // Retain up to max_verify_window() logits. Each graph writes the same single row, so only
-    // an all-row draw needs a device copy. The pinned input words remain live until the group finishes.
+    // Graphs write at a fixed offset with room for the widest step. For a longer
+    // scoring group, copy earlier slices immediately before the final step's rows.
+    const int width = draft_on_ ? kDecodeMax : 1;
+    const int base = graph_logits_offset();
     for (int first = 0; first < r.n_tokens; first += kWindow) {
         const int n = std::min(kWindow, r.n_tokens - first);
         const bool last = first + n == r.n_tokens;
         head_rows_ = r.row_tokens ? n : (last && (r.next_token || r.logits)) ? 1 : 0;
-        for (int i = 0; i < n; ++i) {
-            int32_t* pair = stage_ + 2 * i;
-            pair[0] = r.tokens[first + i];
-            pair[1] = (int32_t) r.pos + first + i;
-            if (cudaMemcpyAsync(s_.tokens, pair, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        const int prefix = std::max(0, n - width);
+        head_offset_ = r.row_tokens ? base - prefix : base + n - prefix - 1;
+        std::copy_n(r.tokens + first, n, stage_);
+        for (int i = 0; i < n;) {
+            const int rows = i < prefix ? std::min(width, prefix - i) : n - i;
+            const bool want_head = rows > 1 || r.row_tokens || (head_rows_ && i + rows == n);
+            int32_t* pos = stage_ + kWindow + i;
+            *pos = (int32_t) r.pos + first + i;
+            if (cudaMemcpyAsync(s_.tokens, stage_ + i, rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+                cudaMemcpyAsync(s_.position, pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
                 return fail("decode input upload failed");
-            if (auto result = step(i >= n - head_rows_); !result.ok()) return result;
-            if (head_rows_ > 1 && cudaMemcpyAsync(s_.logits + (i + 1) * kVocab, s_.logits, kVocab * sizeof(float),
-                                                  cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            auto& step = steps_[want_head ? rows : 0];
+            if (auto result = launch(step, [&] { forward(rows, 0, false, want_head); }); !result.ok()) return result;
+            if (r.row_tokens && i < prefix &&
+                cudaMemcpyAsync(s_.logits + (head_offset_ + i) * kVocab, s_.logits + base * kVocab,
+                                rows * kVocab * sizeof(float), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
                 return fail("cannot retain window logits");
+            i += rows;
         }
         int32_t* picks = stage_ + 2 * kWindow;
         const bool draw = r.row_tokens || (last && r.next_token);
@@ -704,15 +873,150 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 if (cudaMemcpyAsync(picks, s_.pick, head_rows_ * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                     return fail("cannot read the sampled tokens");
             }
-            if (last && r.logits && cudaMemcpyAsync(r.logits, s_.logits, kVocab * sizeof(float),
-                                                    cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            if (last && r.logits && cudaMemcpyAsync(r.logits, h.logits + (head_rows_ - 1) * kVocab,
+                                                    kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return fail("cannot read the last logits");
         }
         if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("decode window failed");
+        if (draft_on_) token_hist_.insert(token_hist_.end(), stage_, stage_ + n);
         next_ += n;
         if (r.row_tokens) std::copy_n(picks, n, r.row_tokens + first);
         if (last && r.next_token) *r.next_token = picks[head_rows_ - 1];
     }
+    window_pos_ = (int) r.pos;
+    window_T_ = r.n_tokens;
+    window_valid_ = draft_on_ && window_T_ > 1 && window_T_ <= kDecodeMax;
+    return {};
+}
+
+model::Result Session::settle(int keep) {
+    if (keep < 0 || keep > window_T_ || window_pos_ + window_T_ != next_) return fail("invalid kept window");
+    if (keep < window_T_) {
+        if (!window_valid_) return fail("no recurrent snapshot for this window");
+        if (keep == 0) {
+            if (cudaMemcpyAsync(state_, d_.state_snap, recurrent_bytes(), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+                return fail("cannot restore KDA snapshot");
+        } else {
+            kda_replay_prefix(d_.state_snap, state_, d_.kda_replay, window_T_, keep, stream_);
+            if (cudaGetLastError() != cudaSuccess) return fail("cannot replay kept KDA rows");
+        }
+    }
+    next_ = window_pos_ + keep;
+    if (draft_on_) commit_history((int) next_);
+    window_valid_ = false;
+    return {};
+}
+
+model::Result Session::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
+    if (n != 1 || !sessions || sessions[0] != this || !kept) return fail("expected one window for this session");
+    return settle(kept[0]);
+}
+
+void Session::commit_history(int len) {
+    // A restored checkpoint can precede set_history. Unknown positions cannot match a token.
+    token_hist_.resize(len, -1);
+    if (len < committed_len_) {
+        last_ngram_.clear();
+        committed_len_ = 0;
+    }
+    for (; committed_len_ < len; ++committed_len_) {
+        Ngram key{-1, -1, -1, -1};
+        for (int j = 0; j < (int) key.size() && j <= committed_len_; ++j) {
+            const int id = token_hist_[committed_len_ - j];
+            if (id < 0) break;
+            key[j] = id;
+            last_ngram_[key] = committed_len_;
+        }
+    }
+}
+
+model::Result Session::set_history(const int32_t* tokens, int64_t n) {
+    if (!draft_on_) return {};
+    if (n < 0 || n > context_ || n != next_ || (n && !tokens)) return fail("invalid restored token history");
+    for (int64_t i = 0; i < n; ++i)
+        if (tokens[i] < 0 || tokens[i] >= kVocab) return fail("restored token outside the vocabulary");
+    commit_history(0);
+    if (n) token_hist_.assign(tokens, tokens + n);
+    commit_history((int) n);
+    window_valid_ = false;
+    window_T_ = 0;
+    return {};
+}
+
+void Session::lookup_hints(DraftControl& ctrl) const {
+    const int pos = ctrl.pos;
+    m_.donor_table().lookup(pos >= 2 ? token_hist_[pos - 2] : -1, pos >= 1 ? token_hist_[pos - 1] : -1,
+                            ctrl.anchor, pos >= 2, pos >= 1, ctrl.ids, ctrl.probs, ctrl.hit);
+    std::fill_n(ctrl.hint, kDraftBlock, -1);
+    // Keys are newest first. Each longer suffix refines the match at the preceding length.
+    Ngram key{-1, -1, -1, -1};
+    int end = -1;
+    for (int j = 0; j < (int) key.size() && j <= pos; ++j) {
+        key[j] = j ? token_hist_[pos - j] : ctrl.anchor;
+        if (key[j] < 0) break;
+        auto match = last_ngram_.find(key);
+        if (match == last_ngram_.end()) break;
+        end = match->second;
+    }
+    if (end < 0) return;
+    for (int j = 0; j < kDraftBlock && end + 1 + j <= pos; ++j) {
+        const int at = end + 1 + j;
+        ctrl.hint[j] = at == pos ? ctrl.anchor : token_hist_[at];
+    }
+}
+
+void Session::draft_step() {
+    const bk::PdlScope pdl(true, /*first_plain=*/true);
+    g_prof.active = false;
+    const auto& w = m_.draft_weights();
+    const auto* ctrl = d_.ctrl;
+    const auto* embedding = m_.weights().embedding;
+
+    // The clean anchor writes only the next uncommitted cache row. Verification
+    // starts at the same position and replaces that row in every MLA layer.
+    Pass p{d_.h, d_.xn, d_.out, d_.work, &ctrl->pos, false, true};
+    bk::iq_embed_rows(kBf16, embedding, kHidden * sizeof(uint16_t), &ctrl->anchor, 1, kHidden, p.h, stream_);
+    layers(p, 0, kDraftCoreStart, 1, 0);
+    draft_init_slots(d_.h, embedding, w.mask_embed, w.slot_embed, w.dmtp_down, w.dmtp_up, w.dmtp_g,
+                     w.bnd_down, w.bnd_up, w.bnd_g, w.mixer_v, w.mixer_u, w.mixer_g, w.donor_up, w.donor_g, w.p_256,
+                     ctrl->ids[0], ctrl->probs[0], ctrl->hit, ctrl->hint, d_.h + kHidden, d_.init_work,
+                     kDraftBlock, kHidden, kVocab, kDraftDonorK, kEps, stream_);
+    layers(p, kDraftCoreStart, kLayers, kDecodeMax, 0, &w);
+    head(d_.h + kHidden, kDraftBlock, s_.logits);
+    draft_argmax_prob(s_.logits, kDraftBlock, kVocab, d_.result->ids, d_.result->conf, d_.work, stream_);
+    if (cudaMemcpyAsync(draft_output_host_, d_.result, sizeof(DraftOutput), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+        throw std::runtime_error("draft output transfer failed");
+}
+
+model::Result Session::draft_begin(int32_t anchor, int64_t pos, int) {
+    if (!draft_on_) return {model::Status::NotImplemented, "bailing_hybrid: drafter disabled"};
+    if (draft_pending_) return fail("a draft is already pending");
+    if (pos != next_ || pos < 0 || pos >= context_) return fail("invalid draft position");
+    if (anchor < 0 || anchor >= kVocab) return fail("draft anchor outside the vocabulary");
+    // draft_begin accepts the entire preceding prefix even when the caller skipped decode_kept.
+    commit_history((int) pos);
+    window_valid_ = false;
+    draft_ctrl_host_->anchor = anchor;
+    draft_ctrl_host_->pos = (int32_t) pos;
+    lookup_hints(*draft_ctrl_host_);
+    if (cudaMemcpyAsync(d_.ctrl, draft_ctrl_host_, sizeof(DraftControl), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return fail("draft control upload failed");
+    if (auto r = launch(draft_graph_, [this] { draft_step(); }); !r.ok()) return r;
+    draft_pending_ = true;
+    if (draft_launch_hook_) (*draft_launch_hook_)();
+    return {};
+}
+
+model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    n = 0;
+    if (!draft_on_) return {model::Status::NotImplemented, "bailing_hybrid: drafter disabled"};
+    if (!draft_pending_) return fail("no pending draft");
+    draft_pending_ = false;
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("draft window failed");
+    if (max_n < 0 || (max_n && (!ids || !conf))) return fail("invalid draft output");
+    n = std::min(kDraftBlock, max_n);
+    std::copy_n(draft_output_host_->ids, n, ids);
+    std::copy_n(draft_output_host_->conf, n, conf);
     return {};
 }
 
@@ -755,6 +1059,9 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (pos < 0 || pos > context_) return fail("invalid recurrent checkpoint position");
+    if (draft_on_) commit_history((int) pos);
+    window_valid_ = false;
+    window_T_ = 0;
     next_ = pos;
     head_rows_ = 0;
     return {};

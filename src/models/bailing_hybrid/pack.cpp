@@ -1,6 +1,9 @@
 #include "models/bailing_hybrid/pack.hpp"
 
+#include "basalt/artifact/dequant.hpp"
+
 #include <algorithm>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::models::bailing_hybrid {
@@ -40,6 +43,51 @@ bool check_experts(const core::ModelFile& file, std::string& err) {
     return false;
 }
 
+// The two sections have the same innermost-first shape and offset convention.
+struct TensorIndex {
+    const Json& tensors;
+    std::string section;
+    uint64_t section_bytes;
+    uint8_t* base;
+    std::string& err;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    uint8_t* operator()(const std::string& name, int type, int cols, int rows = 0) {
+        if (!err.empty()) return nullptr;
+        const Json* t = tensors.get(name);
+        const Json* shape = t ? t->get("shape") : nullptr;
+        const Json* off = t ? t->get("offset") : nullptr;
+        const uint64_t bytes = (uint64_t) cols * std::max(rows, 1) * (type == kF32 ? 4 : type == kBf16 ? 2 : 1);
+        const char* dtype = type == kF32 ? "f32" : type == kBf16 ? "bf16" : "fp8_e4m3";
+        if (!t || !t->get("type") || t->get("type")->s != dtype ||
+            !equals(t->get("type_id"), type) || !equals(t->get("bytes"), bytes) ||
+            (t->get("section") ? t->get("section")->s != section : section != "gguf") ||
+            !shape || !shape->is_array() || shape->items.size() != (rows ? 2u : 1u) ||
+            !equals(&shape->items[0], cols) || (rows && !equals(&shape->items[1], rows)) ||
+            !off || off->type != Json::Type::Int || off->neg || off->u64() % 16 || bytes > section_bytes ||
+            off->u64() > section_bytes - bytes) {
+            err = "missing or malformed tensor " + name;
+            return nullptr;
+        }
+        ranges.emplace_back(off->u64(), off->u64() + bytes);
+        return base ? base + off->u64() : nullptr;
+    }
+
+    bool finish() {
+        if (!err.empty()) return false;
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t i = 1; i < ranges.size(); ++i)
+            if (ranges[i].first < ranges[i - 1].second) {
+                err = "overlapping " + section + " tensors";
+                return false;
+            }
+        if (section_bytes % 16 || ranges.size() != tensors.members.size()) {
+            err = "unaligned " + section + " section or unexpected tensors";
+            return false;
+        }
+        return true;
+    }
+};
+
 }  // namespace
 
 bool Pack::open(const std::string& path, std::string& err) {
@@ -71,7 +119,18 @@ bool Pack::open(const std::string& path, std::string& err) {
     if (!check_experts(file, err)) return false;
     dense_bytes = gguf->bytes;
     Weights check;
-    return bind(check, nullptr, err);
+    if (!bind(check, nullptr, err)) return false;
+    const auto* draft = meta.get("draft");
+    has_draft = draft && file.find("draft/weights");
+    if (!has_draft) return true;
+    if (!equals(draft->get("block_size"), kDraftBlock) || !equals(draft->get("core_start"), kDraftCoreStart) ||
+        !equals(draft->get("p0_rank"), kDraftRank) || draft_weight_bytes() != 77977600 ||
+        !meta.get("draft_tensors") || !meta.get("draft_tensors")->is_object()) {
+        err = "invalid draft geometry, section size or tensor index";
+        return false;
+    }
+    DraftWeights draft_check;
+    return bind_draft(draft_check, nullptr, err);
 }
 
 // Validate before allocating, then bind the same shapes to the bulk load's addresses.
@@ -79,27 +138,7 @@ bool Pack::open(const std::string& path, std::string& err) {
 bool Pack::bind(Weights& w, uint8_t* dense, std::string& err) {
     const Json& tensors = *file.meta().get("tensors");
     scale_count = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
-    auto tensor = [&](const std::string& name, int type, int cols, int rows = 0) -> uint8_t* {
-        if (!err.empty()) return nullptr;
-        const Json* t = tensors.get(name);
-        const Json* shape = t ? t->get("shape") : nullptr;
-        const Json* off = t ? t->get("offset") : nullptr;
-        const uint64_t bytes = (uint64_t) cols * std::max(rows, 1) * (type == kF32 ? 4 : type == kBf16 ? 2 : 1);
-        const char* dtype = type == kF32 ? "f32" : type == kBf16 ? "bf16" : "fp8_e4m3";
-        if (!t || !t->get("type") || t->get("type")->s != dtype ||
-            !equals(t->get("type_id"), type) || !equals(t->get("bytes"), bytes) ||
-            (t->get("section") && t->get("section")->s != "gguf") ||
-            !shape || !shape->is_array() || shape->items.size() != (rows ? 2u : 1u) ||
-            !equals(&shape->items[0], cols) || (rows && !equals(&shape->items[1], rows)) ||
-            !off || off->type != Json::Type::Int || off->neg || off->u64() % 16 || bytes > dense_bytes ||
-            off->u64() > dense_bytes - bytes) {
-            err = "missing or malformed tensor " + name;
-            return nullptr;
-        }
-        ranges.emplace_back(off->u64(), off->u64() + bytes);
-        return dense ? dense + off->u64() : nullptr;
-    };
+    TensorIndex tensor{tensors, "gguf", dense_bytes, dense, err, {}};
     auto f32 = [&](const std::string& name, int cols, int rows = 0) {
         return reinterpret_cast<float*>(tensor(name, kF32, cols, rows));
     };
@@ -156,18 +195,140 @@ bool Pack::bind(Weights& w, uint8_t* dense, std::string& err) {
             l.bias = f32(b + "ffn_gate_bias", kExperts);
         }
     }
-    if (!err.empty()) return false;
-    std::sort(ranges.begin(), ranges.end());
-    for (size_t i = 1; i < ranges.size(); ++i)
-        if (ranges[i].first < ranges[i - 1].second) {
-            err = "overlapping gguf tensors";
-            return false;
-        }
-    if (dense_bytes % 16 || ranges.size() != tensors.members.size()) {
-        err = "unaligned gguf section or unexpected tensors";
+    return tensor.finish();
+}
+
+bool Pack::bind_draft(DraftWeights& w, uint8_t* base, std::string& err) const {
+    if (!has_draft) {
+        err = "pack has no draft weights";
         return false;
     }
+    TensorIndex tensor{*file.meta().get("draft_tensors"), "draft/weights", draft_weight_bytes(), base, err, {}};
+    auto f32 = [&](const char* name, int cols, int rows = 0) {
+        return reinterpret_cast<const float*>(tensor(name, kF32, cols, rows));
+    };
+    auto pair = [&](const std::string& name, int in, int out) {
+        return LoraPair{reinterpret_cast<const uint16_t*>(tensor(name + ".A", kBf16, in, kDraftRank)),
+                        reinterpret_cast<const uint16_t*>(tensor(name + ".B", kBf16, kDraftRank, out))};
+    };
+    w.mask_embed = f32("mask_embed", kHidden);
+    w.slot_embed = f32("slot_embed", kHidden, kDraftBlock);
+    w.dmtp_down = f32("dmtp_anchor.down.weight", kHidden, 256);
+    w.dmtp_up = f32("dmtp_anchor.up.weight", 256, kHidden);
+    w.dmtp_g = f32("dmtp_anchor.g", kHidden);
+    w.bnd_down = f32("bnd_proj.down.weight", kHidden, 256);
+    w.bnd_up = f32("bnd_proj.up.weight", 256, kHidden);
+    w.bnd_g = f32("bnd_proj.g", kHidden);
+    w.mixer_v = f32("lookup_mixer.v.weight", kHidden, 128);
+    w.mixer_u = f32("lookup_mixer.u.weight", 128, kHidden);
+    w.mixer_g = f32("lookup_mixer.g", kHidden);
+    w.donor_up = f32("donor_up.weight", 256, kHidden);
+    w.donor_g = f32("donor_g", kHidden);
+    w.p_256 = f32("p_256", 256, kHidden);
+    for (int i = kDraftCoreStart; i < kLayers; ++i) {
+        auto& l = w.layers[i];
+        const std::string layer = "layers." + std::to_string(i);
+        const auto attn = layer + ".attn.p0_lora.";
+        if (is_mla(i)) {
+            l.mla_q_a = pair(attn + "q_a", kHidden, kQuery);
+            l.mla_q_b = pair(attn + "q_b", kQuery, kHeads * (kDim + kRope));
+            l.mla_kv_a = pair(attn + "kv_a", kHidden, kCache);
+            l.mla_kv_b = pair(attn + "kv_b", kRank, 2 * kInner);
+            l.mla_dense = pair(attn + "dense", kInner, kHidden);
+        } else {
+            l.kda_q = pair(attn + "q_proj", kHidden, kInner);
+            l.kda_k = pair(attn + "k_proj", kHidden, kInner);
+            l.kda_v = pair(attn + "v_proj", kHidden, kInner);
+            l.kda_f = pair(attn + "f_proj", kHidden, kInner);
+            l.kda_g = pair(attn + "g_proj", kHidden, kInner);
+            l.kda_o = pair(attn + "o_proj", kInner, kHidden);
+        }
+        const auto mlp = layer + ".mlp.p0_lora.";
+        l.sh_gate = pair(mlp + "sh_gate", kHidden, kFF);
+        l.sh_up = pair(mlp + "sh_up", kHidden, kFF);
+        l.sh_down = pair(mlp + "sh_down", kFF, kHidden);
+    }
+    return tensor.finish();
+}
+
+bool DonorTable::open(const core::ModelFile& file, std::string& err) {
+    struct Header {
+        char magic[4];
+        uint32_t version, vocab, steps, topk, n_tables;
+        uint8_t reserved[40];
+    };
+    static_assert(sizeof(Header) == 64 && sizeof(Entry) == 40);
+    constexpr Header expected{{'B', 'W', 'D', 'N'}, 1, kVocab, kDraftBlock, kDraftDonorK, 2 * kDraftBlock, {}};
+    const auto range = file.range("draft/donor");
+    uint64_t pos = sizeof(Header) + sizeof(tables_);
+    if (range.bytes < pos || range.offset % 16) {
+        err = "truncated or unaligned draft/donor";
+        return false;
+    }
+    auto view = platform::MappedFile::open_ro(range.path, &err, {range.offset, range.bytes});
+    if (!view) return false;
+    if (std::memcmp(view->data(), &expected, sizeof(expected))) {
+        err = "invalid draft/donor header";
+        return false;
+    }
+    decltype(tables_) directory;
+    std::memcpy(directory.data(), view->data() + sizeof(Header), sizeof(directory));
+    // BWDN v1 stores each array in directory order with 16-byte padding. Bound the
+    // count before multiplying, without faulting in the donor payload at startup.
+    auto extent = [&](uint64_t off, uint64_t count, uint64_t stride) {
+        if (off != pos || off > range.bytes || count > (range.bytes - off) / stride) return false;
+        const uint64_t end = off + count * stride;
+        const uint64_t pad = (16 - end % 16) % 16;
+        if (pad > range.bytes - end) return false;
+        pos = end + pad;
+        return true;
+    };
+    for (size_t i = 0; i < directory.size(); ++i) {
+        const auto& t = directory[i];
+        if (t.n != 3 - i / kDraftBlock || t.j != i % kDraftBlock ||
+            !extent(t.keys_off, t.count, sizeof(int64_t)) ||
+            !extent(t.ids_off, t.count, kDraftDonorK * sizeof(int32_t)) ||
+            !extent(t.probs_off, t.count, kDraftDonorK * sizeof(uint16_t))) {
+            err = "invalid draft/donor directory entry " + std::to_string(i);
+            return false;
+        }
+    }
+    if (pos != range.bytes) {
+        err = "unexpected trailing draft/donor data";
+        return false;
+    }
+    view_ = std::move(*view);
+    tables_ = directory;
     return true;
+}
+
+void DonorTable::lookup(int32_t t_m2, int32_t t_m1, int32_t t_0, bool has_m2, bool has_m1,
+                        int32_t ids[kDraftBlock][kDraftDonorK], float probs[kDraftBlock][kDraftDonorK],
+                        int32_t hit[kDraftBlock]) const {
+    for (int j = 0; j < kDraftBlock; ++j) {
+        std::fill_n(ids[j], kDraftDonorK, -1);
+        std::fill_n(probs[j], kDraftDonorK, 0.f);
+        hit[j] = 0;
+    }
+    auto valid = [](int32_t id) { return id >= 0 && id < kVocab; };
+    if (!view_ || !has_m1 || !valid(t_m1) || !valid(t_0)) return;
+    auto search = [&](int first, int64_t key) {
+        for (int j = 0; j < kDraftBlock; ++j) {
+            const auto& t = tables_[first + j];
+            if (hit[j] || !t.count) continue;
+            const auto* keys = reinterpret_cast<const int64_t*>(view_.data() + t.keys_off);
+            const auto* it = std::lower_bound(keys, keys + t.count, key);
+            if (it == keys + t.count || *it != key) continue;
+            const size_t offset = (it - keys) * kDraftDonorK;
+            const auto* tokens = reinterpret_cast<const int32_t*>(view_.data() + t.ids_off);
+            const auto* p = reinterpret_cast<const uint16_t*>(view_.data() + t.probs_off);
+            std::copy_n(tokens + offset, kDraftDonorK, ids[j]);
+            std::transform(p + offset, p + offset + kDraftDonorK, probs[j], fp16_to_fp32);
+            hit[j] = 1;
+        }
+    };
+    if (has_m2 && valid(t_m2)) search(0, ((int64_t) t_m2 * kVocab + t_m1) * kVocab + t_0);
+    search(kDraftBlock, (int64_t) t_m1 * kVocab + t_0);
 }
 
 }  // namespace basalt::models::bailing_hybrid

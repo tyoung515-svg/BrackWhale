@@ -11,6 +11,8 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::bailing_hybrid {
 namespace {
 
@@ -22,16 +24,18 @@ program::VramReserve reserve(const model::LoadRequest& req) {
     return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, kBailingHybridReserve.mib, 0);
 }
 
-// The same three allocations in the dry run and at start. The expert arena starts at offset 0.
+// The dry run and load budget the same arenas, including the optional draft workspace.
 void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, model::CardMemory& c) {
+    const bool draft_enabled = pack.has_draft && req.spec >= 2;
+    const uint64_t draft_bytes = draft_enabled ? pack.draft_weight_bytes() : 0;
     c.role = "main";
     c.reserve = (uint64_t) reserve(req).mib << 20;
     c.experts = c.experts_full = kRouted;
     c.expert_bytes = kExpertBytes;
-    c.weights = core::cuda_malloc_bytes(kExpertBytes + Model::kMlaSplitBytes + pack.weight_bytes()) - kExpertBytes;
+    c.weights = core::cuda_malloc_bytes(kExpertBytes + Model::kMlaSplitBytes + pack.weight_bytes() + draft_bytes) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    c.workspace = core::cuda_malloc_bytes(Session::workspace_bytes(context));
+    c.workspace = Session::workspace_bytes(context, draft_enabled);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
@@ -66,7 +70,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) {
         Pack pack;
         std::string err;
     };
-    const auto& r = ask.reads->get<Read>([&](Read& read) { read.pack.open(ask.req.paths.front(), read.err); });
+    const auto& r = ask.reads->get<Read>([&](Read& read) {
+        if (!read.pack.open(ask.req.paths.front(), read.err)) return;
+        // Check the directory once for the dry run, without retaining or reading the payload.
+        if (read.pack.has_draft && ask.req.spec >= 2 && read.pack.file.find("draft/donor")) {
+            DonorTable donor;
+            donor.open(read.pack.file, read.err);
+        }
+    });
     if (!r.err.empty()) {
         out.reason = r.err;
         return;
@@ -93,6 +104,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     const int kv_mode = Session::kv_mode(req.kv);
     fp8_ = kv_mode == kKvModeFp8;
     if (!pack_.open(req.paths.front(), err)) return fail(err);
+    const bool draft_enabled = pack_.has_draft && req.spec >= 2;
+    spec_window_ = draft_enabled ? std::min(req.spec, kDecodeMax) : 1;
+    if (draft_enabled && pack_.file.find("draft/donor") && !donor_table_.open(pack_.file, err)) return fail(err);
 
     int dev = 0;
     size_t free = 0, total = 0;
@@ -106,11 +120,15 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                     "host_weight_bytes=0 host_embedding_bytes=0 spill_bytes=0",
               (unsigned long long) weight_bytes(), (unsigned long long) kExpertBytes, (unsigned long long) c.kv,
               (unsigned long long) c.workspace, (unsigned long long) c.runtime);
+    log::info(kLog, "draft_weight_bytes=%llu donor_ram_bytes=%llu",
+              (unsigned long long) (draft_enabled ? pack_.draft_weight_bytes() : 0),
+              (unsigned long long) donor_table_.bytes());
     if (err = shortfall(c); !err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
     try {
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
         auto* experts = static_cast<uint8_t*>(arena_->alloc(kExpertBytes));
         auto* split = static_cast<uint16_t*>(arena_->alloc(kMlaSplitBytes));
+        auto* draft = draft_enabled ? static_cast<uint8_t*>(arena_->alloc(pack_.draft_weight_bytes())) : nullptr;
         auto* dense = static_cast<uint8_t*>(arena_->alloc(pack_.weight_bytes()));
         if (!pack_.bind(weights_, dense, err)) return fail(err);
         // Keep the pack's interleaved projections intact. Decode reads contiguous K and V planes.
@@ -128,6 +146,13 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         item.bytes = pack_.dense_bytes;
         item.dev = dense;
         reads.add(item);
+        if (draft_enabled) {
+            if (!pack_.bind_draft(draft_weights_, draft, err)) return fail(err);
+            item.off = pack_.file.find("draft/weights")->offset;
+            item.bytes = pack_.draft_weight_bytes();
+            item.dev = draft;
+            reads.add(item);
+        }
         item.bytes = kBlob * kExperts;
         for (int i = 1; i < kLayers; ++i) {
             auto& w = weights_.layers[i];

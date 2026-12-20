@@ -46,6 +46,36 @@ void mla_prepare_kv_and_rope(const float* q_raw,       // [T][n_heads * (nope + 
                              int kv_mode,
                              void* stream);
 
+/// Prepare masked rows at pos0 + 1 + j. Keep the normalized latent [B][kv_rank] and
+/// rotated key [B][rope_dim] in FP32 for kv_b and block attention. The cache is untouched.
+void mla_prepare_draft_qkv(const float* q_raw,
+                           const float* kv_raw,
+                           const float* kv_norm_w,
+                           float* q_nope_out,
+                           float* q_rope_out,
+                           float* c_kv_norm_out,
+                           float* k_rope_out,
+                           const int32_t* pos0_dev,
+                           int pos0_host,
+                           int B,
+                           int n_heads,
+                           int kv_rank,
+                           int nope_dim,
+                           int rope_dim,
+                           float eps,
+                           float rope_theta,
+                           void* stream);
+
+/// Split each [nope_dim + v_dim] row of the [B][n_heads] kv_b output into K and V.
+void mla_deinterleave_kv_b(const float* kv_b_out,
+                           float* k_blk_nope,
+                           float* v_blk,
+                           int B,
+                           int n_heads,
+                           int nope_dim,
+                           int v_dim,
+                           void* stream);
+
 /// Absorbed MLA query projection (for decode / small T):
 ///   q_abs[t, h, r] = sum_d W_uk[h, d, r] * q_nope[t, h, d]
 ///   Layouts:
@@ -108,6 +138,38 @@ void mla_decode_attend(const float* q_abs,
                        int max_splits,
                        float* o_lat,
                        void* stream);
+
+std::size_t mla_draft_workspace_bytes(int B, int n_heads, int kv_rank, int max_splits);
+
+/// Queries and outputs contain the clean anchor followed by B masks. The anchor attends
+/// only to cache rows 0 through pos0. The masks also attend to all B masked rows.
+/// W_uv is the same BF16 projection as in mla_project_v. k_blk_rope is shared across heads.
+/// work holds mla_draft_workspace_bytes bytes. o_out is [1+B][n_heads][v_dim] FP32 and
+/// may reuse q_nope when v_dim == nope_dim <= kv_rank.
+void mla_draft_attend(const float* q_abs,
+                      const float* q_nope,
+                      const float* q_rope,
+                      const float* k_blk_nope,
+                      const float* k_blk_rope,
+                      const float* v_blk,
+                      const uint16_t* W_uv,
+                      const void* kv_cache,
+                      const float* kv_scales,
+                      const int32_t* pos0_dev,
+                      int pos0_host,
+                      int max_ctx,
+                      int B,
+                      int n_heads,
+                      int kv_rank,
+                      int nope_dim,
+                      int rope_dim,
+                      int v_dim,
+                      float scale,
+                      int kv_mode,
+                      void* work,
+                      int max_splits,
+                      float* o_out,
+                      void* stream);
 
 /// Absorbed causal MLA prefill over cache rows [0..pos0+T-1] in the selected kv_mode.
 /// Supports arbitrary T and pos0 up to 131072 (causal mask: token t attends to keys 0..pos0+t).

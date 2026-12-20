@@ -138,9 +138,10 @@ __device__ void pack_nvfp4(Nvfp4Row& row, const float* values, int i) {
     }
 }
 
-__device__ void prepare(Prepare a, int t, int h) {
-    const int i = threadIdx.x, pos = a.pos.at(t);
-    if (pos < 0 || pos >= a.pos.capacity) return;
+template<bool Draft>
+__device__ void prepare(Prepare a, int t, int h, float* latent, float* key) {
+    const int i = threadIdx.x, pos = a.pos.at(t + int(Draft));
+    if (!Draft && (pos < 0 || pos >= a.pos.capacity)) return;
     if (h < a.heads) {
         if (!a.nope && !a.rope) return;
         const size_t row = (size_t) t * a.heads + h;
@@ -157,8 +158,11 @@ __device__ void prepare(Prepare a, int t, int h) {
     float ss = 0.f;
     for (int d = i; d < a.rank; d += kPrepThreads) ss = fmaf(kv[d], kv[d], ss);
     const float inv = rsqrtf(reduce_block<false>(ss) / a.rank + a.eps);
-    for (int d = i; d < a.rank; d += kPrepThreads) values[d] = kv[d] * inv * a.w[d];
-    if (i < a.nr / 2) rotate(kv + a.rank, values + a.rank, i, a.nr, pos, a.theta);
+    float* norm = Draft ? latent + (size_t) t * a.rank : values;
+    float* rope = Draft ? key + (size_t) t * a.nr : values + a.rank;
+    for (int d = i; d < a.rank; d += kPrepThreads) norm[d] = kv[d] * inv * a.w[d];
+    if (i < a.nr / 2) rotate(kv + a.rank, rope, i, a.nr, pos, a.theta);
+    if constexpr (Draft) return;
     __syncthreads();
 
     if (a.mode == kKvModeNvfp4) {
@@ -181,7 +185,21 @@ __device__ void prepare(Prepare a, int t, int h) {
     }
 }
 
-__global__ void prepare_kernel(Prepare a) { prepare(a, blockIdx.x, blockIdx.y); }
+__global__ void prepare_kernel(Prepare a) { prepare<false>(a, blockIdx.x, blockIdx.y, nullptr, nullptr); }
+
+__global__ void prepare_draft_kernel(Prepare a, float* latent, float* key) {
+    prepare<true>(a, blockIdx.x, blockIdx.y, latent, key);
+}
+
+__device__ void split_kv(const float* kv, float* k, float* v, int nq, int nv, size_t row) {
+    const float* src = kv + row * (nq + nv);
+    for (int d = threadIdx.x; d < nq; d += blockDim.x) k[row * nq + d] = src[d];
+    for (int d = threadIdx.x; d < nv; d += blockDim.x) v[row * nv + d] = src[nq + d];
+}
+
+__global__ void split_kv_kernel(const float* kv, float* k, float* v, int nq, int nv) {
+    split_kv(kv, k, v, nq, nv, blockIdx.x);
+}
 
 struct Projection {
     const float* x;
@@ -238,6 +256,7 @@ struct Attention {
     int heads;
     float scale;
     float* out;
+    bool fixed_prefix = false;
 };
 
 struct Partials {
@@ -289,19 +308,39 @@ __device__ __forceinline__ float4 load4(Attention a, int pos, int j) {
     return make_float4(lo.x * s, lo.y * s, hi.x * s, hi.y * s);
 }
 
-__device__ void merge_row(Partials p, size_t row, float* out, bool rotated) {
+// Use mqa::merge's single-head reduction order and retain the maximum and
+// denominator when the masked block still has to join the distribution.
+__device__ void merge_row(Partials p, int active, size_t row, float* out, bool rotated, float* m_out, float* l_out) {
     const size_t base = row * p.splits;
-    const float sink = -INFINITY;  // no attention sink
-    float2 value[1];
-    mqa::merge<1, false>(p.values + base * kRank, 0, p.stats + 2 * base, 0, p.splits, &sink, nullptr, value);
-    if (rotated) {
-        const float2 v = pair_butterflies<8>(value[0], threadIdx.x);
-        value[0] = make_float2(v.x * 0.25f, v.y * 0.25f);
+    const float* stats = p.stats + 2 * base;
+    float m = -INFINITY, l = 0.f;
+    for (int c = 0; c < active; ++c) m = fmaxf(m, stats[2 * c]);
+    float2 value = {};
+    for (int c = 0; c < active; ++c) {
+        const float mc = stats[2 * c];
+        if (mc == -INFINITY) continue;
+        const float w = expf(mc - m);
+        const float2 v = reinterpret_cast<const float2*>(p.values + (base + c) * kRank)[threadIdx.x];
+        l = fmaf(stats[2 * c + 1], w, l);
+        value.x = fmaf(v.x, w, value.x);
+        value.y = fmaf(v.y, w, value.y);
     }
-    reinterpret_cast<float2*>(out + row * kRank)[threadIdx.x] = value[0];
+    if (m_out && !threadIdx.x) {
+        m_out[row] = m;
+        l_out[row] = l;
+    }
+    const float inv = l > 0.f ? 1.f / l : 0.f;
+    value = make_float2(value.x * inv, value.y * inv);
+    if (rotated) {
+        const float2 v = pair_butterflies<8>(value, threadIdx.x);
+        value = make_float2(v.x * 0.25f, v.y * 0.25f);
+    }
+    reinterpret_cast<float2*>(out + row * kRank)[threadIdx.x] = value;
 }
 
-__global__ void merge_kernel(Partials p, float* out, bool rotated) { merge_row(p, blockIdx.x, out, rotated); }
+__global__ void merge_kernel(Partials p, float* out, bool rotated, float* m, float* l) {
+    merge_row(p, p.splits, blockIdx.x, out, rotated, m, l);
+}
 
 // Four QK slices contribute to each score. Decode can split the 32 keys
 // further across warps, while prefill shares them across four queries.
@@ -402,7 +441,7 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
     const int token = warp / warps, w = warp % warps, t = t0 + token;
     const int slice = w % kSlices, key0 = (w / kSlices) * keys;
     const size_t row0 = (size_t) t * a.heads + h0;
-    const int limit = decode ? a.pos.at(t0) + 1 : a.pos.host + min(t0 + Tokens, T);
+    const int limit = decode ? a.pos.at(a.fixed_prefix ? 0 : t0) + 1 : a.pos.host + min(t0 + Tokens, T);
     int first = 0, n = min(limit, a.pos.capacity);
     if constexpr (decode) {
         const int tiles = (n + kCells - 1) / kCells;
@@ -575,6 +614,82 @@ template<int Mode>
 __global__ void __launch_bounds__(kDecodeThreads, 2) decode_kernel(Attention a, Partials p) {
     __shared__ TileStorage<1> tile;
     absorbed<Mode>(a, blockIdx.z, blockIdx.z + 1, blockIdx.y * kHeads, tile, nullptr, p, blockIdx.x);
+}
+
+// The prefix is common to every draft query. Skip trailing empty splits
+// without changing split boundaries or the order of the live partials.
+__global__ void draft_merge_kernel(Partials p, Position pos, float* out, bool rotated, float* m, float* l) {
+    const int tiles = (min(pos.at(0) + 1, pos.capacity) + kCells - 1) / kCells;
+    const int span = max(1, (tiles + p.splits - 1) / p.splits);
+    merge_row(p, (tiles + span - 1) / span, blockIdx.x, out, rotated, m, l);
+}
+
+void launch_decode(Attention a, int T, int mode, float* values, int splits, float* m, float* l, cudaStream_t stream) {
+    const Partials p{values, values + (size_t) T * a.heads * splits * kRank, splits};
+    const dim3 grid(splits, (a.heads + kHeads - 1) / kHeads, T);
+    if (mode == kKvModeNvfp4) decode_kernel<kKvModeNvfp4><<<grid, kDecodeThreads, 0, stream>>>(a, p);
+    else if (mode == kKvModeFp8) decode_kernel<kKvModeFp8><<<grid, kDecodeThreads, 0, stream>>>(a, p);
+    else decode_kernel<kKvModeFp16><<<grid, kDecodeThreads, 0, stream>>>(a, p);
+    if (a.fixed_prefix)
+        draft_merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.pos, a.out, mode == kKvModeNvfp4, m, l);
+    else
+        merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.out, mode == kKvModeNvfp4, m, l);
+}
+
+struct DraftBlock {
+    const float *q, *qr, *k, *kr, *v, *past, *m, *l;
+    float* out;
+    int slots, heads, nq, nr, nv;
+    float scale;
+};
+
+// One warp per masked key. Every slot sees the whole block, with no causal cutoff.
+__device__ void draft_row(DraftBlock a, size_t row, int head, float* weights) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (row < (size_t) a.heads) {
+        for (int d = tid; d < a.nv; d += kDecodeThreads) a.out[row * a.nv + d] = a.past[row * a.nv + d];
+        return;
+    }
+    __shared__ float past_mass, block_scale, denom;
+    for (int j = warp; j < a.slots; j += kDecodeWarps) {
+        const size_t key = (size_t) j * a.heads + head;
+        float dot = 0.f;
+        for (int d = lane; d < a.nq; d += 32) dot = fmaf(a.q[row * a.nq + d], a.k[key * a.nq + d], dot);
+        for (int d = lane; d < a.nr; d += 32) dot = fmaf(a.qr[row * a.nr + d], a.kr[j * a.nr + d], dot);
+        dot = warp_sum(dot);
+        if (!lane) weights[j] = dot * a.scale;
+    }
+    __syncthreads();
+    if (!warp) {
+        float m = -INFINITY, l = 0.f;
+        for (int j = lane; j < a.slots; j += 32) m = fmaxf(m, weights[j]);
+        m = warp_max(m);
+        for (int j = lane; j < a.slots; j += 32) {
+            weights[j] = expf(weights[j] - m);
+            l += weights[j];
+        }
+        l = warp_sum(l);
+        if (!lane) {
+            const float next = fmaxf(a.m[row], m);
+            const float wp = a.l[row] > 0.f ? expf(a.m[row] - next) : 0.f;
+            past_mass = a.l[row] * wp;
+            block_scale = expf(m - next);
+            denom = past_mass + l * block_scale;
+        }
+    }
+    __syncthreads();
+    for (int d = tid; d < a.nv; d += kDecodeThreads) {
+        float num = 0.f;
+        for (int j = 0; j < a.slots; ++j)
+            num = fmaf(weights[j], a.v[((size_t) j * a.heads + head) * a.nv + d], num);
+        const size_t i = row * a.nv + d;
+        a.out[i] = (a.past[i] * past_mass + num * block_scale) / denom;
+    }
+}
+
+__global__ void draft_kernel(DraftBlock a) {
+    extern __shared__ float weights[];
+    draft_row(a, (size_t) blockIdx.y * a.heads + blockIdx.x, blockIdx.x, weights);
 }
 
 template<int Mode>
@@ -842,6 +957,23 @@ void mla_prepare_kv_and_rope(const float* q_raw, const float* kv_raw, const floa
     prepare_kernel<<<dim3(T, n_heads + 1), kPrepThreads, 0, (cudaStream_t) stream>>>(a);
 }
 
+void mla_prepare_draft_qkv(const float* q_raw, const float* kv_raw, const float* kv_norm_w, float* q_nope_out,
+                           float* q_rope_out, float* c_kv_norm_out, float* k_rope_out, const int32_t* pos0_dev,
+                           int pos0_host, int B, int n_heads, int kv_rank, int nope_dim, int rope_dim,
+                           float eps, float rope_theta, void* stream) {
+    if (B <= 0 || n_heads <= 0) return;
+    check_width(kv_rank, rope_dim);
+    const Prepare a{q_raw, kv_raw, kv_norm_w, nullptr, nullptr, q_nope_out, q_rope_out, {pos0_dev, pos0_host, 0},
+                    n_heads, kv_rank, nope_dim, rope_dim, eps, rope_theta, 0};
+    prepare_draft_kernel<<<dim3(B, n_heads + 1), kPrepThreads, 0, (cudaStream_t) stream>>>(a, c_kv_norm_out, k_rope_out);
+}
+
+void mla_deinterleave_kv_b(const float* kv_b_out, float* k_blk_nope, float* v_blk, int B, int n_heads,
+                           int nope_dim, int v_dim, void* stream) {
+    if (B <= 0 || n_heads <= 0) return;
+    split_kv_kernel<<<B * n_heads, 128, 0, (cudaStream_t) stream>>>(kv_b_out, k_blk_nope, v_blk, nope_dim, v_dim);
+}
+
 void mla_absorb_q(const float* q_nope, const uint16_t* W_uk, float* q_abs, int T, int n_heads, int nope_dim, int kv_rank,
                   void* stream) {
     if (T <= 0 || n_heads <= 0) return;
@@ -869,15 +1001,37 @@ void mla_decode_attend(const float* q_abs, const float* q_rope, const void* kv_c
     check_width(kv_rank, rope_dim);
     if (!work || max_splits <= 0) throw std::invalid_argument("MLA decode requires split workspace");
     const Attention a{q_abs, q_rope, kv_cache, kv_scales, {pos0_dev, pos0_host, max_ctx}, n_heads, scale, o_lat};
+    launch_decode(a, T, kv_mode, static_cast<float*>(work), max_splits, nullptr, nullptr, (cudaStream_t) stream);
+}
+
+std::size_t mla_draft_workspace_bytes(int B, int n_heads, int kv_rank, int max_splits) {
+    if (B <= 0) return 0;
+    const size_t bytes = mla_decode_workspace_bytes(B + 1, n_heads, kv_rank, max_splits);
+    return bytes ? bytes + (size_t) (B + 1) * n_heads * (kv_rank + 2) * sizeof(float) : 0;
+}
+
+void mla_draft_attend(const float* q_abs, const float* q_nope, const float* q_rope, const float* k_blk_nope,
+                      const float* k_blk_rope, const float* v_blk, const uint16_t* W_uv, const void* kv_cache,
+                      const float* kv_scales, const int32_t* pos0_dev, int pos0_host, int max_ctx, int B, int n_heads,
+                      int kv_rank, int nope_dim, int rope_dim, int v_dim, float scale, int kv_mode,
+                      void* work, int max_splits, float* o_out, void* stream) {
+    check_mode(kv_mode);
+    if (B <= 0 || n_heads <= 0) return;
+    check_width(kv_rank, rope_dim);
+    if (!work || max_splits <= 0) throw std::invalid_argument("MLA draft requires split workspace");
+    const size_t rows = (size_t) (B + 1) * n_heads;
     float* values = static_cast<float*>(work);
-    const Partials p{values, values + (size_t) T * n_heads * max_splits * kRank, max_splits};
-    const dim3 grid(max_splits, (n_heads + kHeads - 1) / kHeads, T);
+    float* latent = values + mla_decode_workspace_bytes(B + 1, n_heads, kv_rank, max_splits) / sizeof(float);
+    float *m = latent + rows * kv_rank, *l = m + rows;
+    const Attention a{q_abs, q_rope, kv_cache, kv_scales, {pos0_dev, pos0_host, max_ctx}, n_heads, scale, latent, true};
     const cudaStream_t s = (cudaStream_t) stream;
-    constexpr int threads = kDecodeThreads;
-    if (kv_mode == kKvModeNvfp4) decode_kernel<kKvModeNvfp4><<<grid, threads, 0, s>>>(a, p);
-    else if (kv_mode == kKvModeFp8) decode_kernel<kKvModeFp8><<<grid, threads, 0, s>>>(a, p);
-    else decode_kernel<kKvModeFp16><<<grid, threads, 0, s>>>(a, p);
-    merge_kernel<<<T * n_heads, kRank / 2, 0, s>>>(p, o_lat, kv_mode == kKvModeNvfp4);
+    launch_decode(a, B + 1, kv_mode, values, max_splits, m, l, s);
+    // Reuse the dead split values so o_out can alias q_nope as in decode.
+    float* past = v_dim <= kv_rank ? values : o_out;
+    mla_project_v(latent, W_uv, past, B + 1, n_heads, v_dim, kv_rank, stream);
+    const DraftBlock block{q_nope, q_rope, k_blk_nope, k_blk_rope, v_blk, past, m, l, o_out,
+                           B, n_heads, nope_dim, rope_dim, v_dim, scale};
+    draft_kernel<<<dim3(n_heads, B + 1), kDecodeThreads, B * sizeof(float), s>>>(block);
 }
 
 void mla_prefill_attend(const float* q_abs, const float* q_rope, const void* kv_cache, const float* kv_scales,

@@ -1,4 +1,5 @@
 #include "models/bailing_hybrid/model.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/program/options.hpp"
 #include "program/tokenizer/unicode_flags.hpp"
@@ -30,6 +31,19 @@ public:
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        core::ModelFile file;
+        std::string err;
+        const bool present = !o.model.empty() && file.open(o.model, err) && file.load_meta(err) &&
+                             file.find("draft/weights") && file.meta().get("draft");
+        if (!o.spec_given) o.spec = present ? kDecodeMax : 0;
+        if (o.spec >= 2 && !present) {
+            log::warn("basalt bailing_hybrid", "--spec %d off: the pack has no drafter", o.spec);
+            o.spec = 0;
+        }
+        if (o.spec > kDecodeMax) {
+            log::warn("basalt bailing_hybrid", "--spec %d limited to %d", o.spec, kDecodeMax);
+            o.spec = kDecodeMax;
+        }
         return model::check_kv(kv_formats(), o.kv, "basalt bailing_hybrid");
     }
 

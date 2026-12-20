@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/bailing_hybrid/meta.hpp"
+
 #include <cstdint>
 
 namespace basalt::models::bailing_hybrid {
@@ -43,6 +45,20 @@ void kda_front(const float* q_in,
                int head_dim,
                int update_ring,
                void* stream);
+
+struct KdaReplay {
+    float raw[3 * kDecodeMax * kInner];    // q, k, v at the actual window width
+    float front[4 * kDecodeMax * kInner];  // convolved q, k, v and decay
+    float beta[kDecodeMax * kHeads];
+};
+
+/// Run the anchor or anchor plus all masks without writing back the terminal state.
+void kda_draft_scan(const float* state, const float* q, const float* k, const float* v, const float* g,
+                    const float* beta, float* out, bool masks, void* stream);
+
+/// Restore all layers from the pre-window snapshot and apply 0 < keep < rows saved tokens.
+/// Both state buffers contain the convolution rings after the recurrent matrices.
+void kda_replay_prefix(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep, void* stream);
 
 /// KDA delta-rule recurrence scan (per head, state [n_heads][dv][dk] FP32):
 ///   h <- h .* g[t, h, :]

@@ -9,7 +9,7 @@ namespace {
 
 namespace tc = basalt::kernels::fp8_tma;
 
-constexpr int kDim = 128;
+static_assert(kDim == 128);
 constexpr int kWarps = 4;
 constexpr int kRowsPerWarp = 2;
 
@@ -54,9 +54,12 @@ struct Front {
     int T, heads, dim, update;
 };
 
+template<bool ReadOnly = false>
 __device__ void front_rows(Front a, int head, int tile) {
-    // Only the first tile needs history. It owns all three seeded outputs and the ring update.
-    const int first = tile ? tile + 2 : 0, end = tile ? first + 1 : min(3, a.T);
+    // A writer owns all three seeded outputs before advancing the ring.
+    // A read-only pass can compute every output independently.
+    const int first = ReadOnly ? tile : tile ? tile + 2 : 0;
+    const int end = ReadOnly || tile ? first + 1 : min(3, a.T);
     const int d = threadIdx.x, c = head * a.dim + d, width = a.heads * a.dim;
     __shared__ float2 sums[kDim / 32];
     for (int t = first; t < end; ++t) {
@@ -84,7 +87,7 @@ __device__ void front_rows(Front a, int head, int tile) {
         }
         if (t + 1 < end) __syncthreads();
     }
-    if (tile == 0 && a.update && d < a.dim) {
+    if (!ReadOnly && tile == 0 && a.update && d < a.dim) {
         a.q.advance(a.T, c, width);
         a.k.advance(a.T, c, width);
         a.v.advance(a.T, c, width);
@@ -92,6 +95,7 @@ __device__ void front_rows(Front a, int head, int tile) {
 }
 
 __global__ void front_kernel(Front a) { front_rows(a, blockIdx.y, blockIdx.x); }
+__global__ void draft_front_kernel(Front a) { front_rows<true>(a, blockIdx.y, blockIdx.x); }
 
 struct Scan {
     float* state;
@@ -139,8 +143,10 @@ union alignas(16) ScanStorage {
     } input;
 };
 
-template<int Tile>
-__device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
+enum class ScanMode { Update, Draft, Replay };
+
+template<int Tile, ScanMode Mode = ScanMode::Update>
+__device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s, const float* initial = nullptr) {
     constexpr int N = kDim / 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int v0 = (block * kWarps + warp) * kRowsPerWarp;
@@ -150,7 +156,7 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
         if (v0 + r >= a.dv) continue;
         const size_t base = ((size_t) head * a.dv + v0 + r) * a.dk;
         Channels& row = s.state[warp][r];
-        row.load(a.state + base, lane, a.dk);
+        row.load((Mode == ScanMode::Update ? a.state : initial) + base, lane, a.dk);
         __syncwarp();
 #pragma unroll
         for (int j = 0; j < N; ++j) h[r][j] = row.x[j * 32 + lane];
@@ -168,6 +174,9 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
 #pragma unroll
             for (int i = warp; i < 3 * Tile; i += kWarps) {
                 const int t = i / 3, part = i % 3;
+                if constexpr (Mode == ScanMode::Replay) {
+                    if (!part) continue;
+                }
                 const float* src = part == 0 ? a.q : part == 1 ? a.k : a.g;
                 ScanStep& step = input.steps[t];
                 Channels& dst = part == 0 ? step.q : part == 1 ? step.k : step.g;
@@ -179,7 +188,7 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
         } else {
             for (int t = warp; t < count; t += kWarps) {
                 const size_t base = ((size_t) (t0 + t) * a.heads + head) * a.dk;
-                input.steps[t].q.load(a.q + base, lane, a.dk);
+                if constexpr (Mode != ScanMode::Replay) input.steps[t].q.load(a.q + base, lane, a.dk);
                 input.steps[t].k.load(a.k + base, lane, a.dk);
                 input.steps[t].g.load(a.g + base, lane, a.dk);
             }
@@ -201,7 +210,7 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
 #pragma unroll
             for (int j = 0; j < N; ++j) {
                 const int d = j * 32 + lane;
-                q[j] = input.steps[t].q.x[d];
+                if constexpr (Mode != ScanMode::Replay) q[j] = input.steps[t].q.x[d];
                 k[j] = input.steps[t].k.x[d];
                 g[j] = input.steps[t].g.x[d];
             }
@@ -221,13 +230,16 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s) {
 #pragma unroll
                 for (int j = 0; j < N; ++j) {
                     h[r][j] = fmaf(u, k[j], h[r][j]);
-                    y = fmaf(h[r][j], q[j], y);
+                    if constexpr (Mode != ScanMode::Replay) y = fmaf(h[r][j], q[j], y);
                 }
-                y = warp_sum(y);
-                if (lane == 0) a.out[vi + r] = y;
+                if constexpr (Mode != ScanMode::Replay) {
+                    y = warp_sum(y);
+                    if (lane == 0) a.out[vi + r] = y;
+                }
             }
         }
     }
+    if constexpr (Mode == ScanMode::Draft) return;
     __syncthreads();
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
@@ -245,6 +257,41 @@ template<int Tile>
 __global__ void scan_kernel(Scan a) {
     __shared__ ScanStorage<Tile> s;
     scan_rows(a, blockIdx.x, blockIdx.y, s);
+}
+
+template<int Tile>
+__global__ void draft_scan_kernel(const float* state, const float* q, const float* k, const float* v,
+                                  const float* g, const float* beta, float* out) {
+    __shared__ ScanStorage<Tile> s;
+    const Scan a{nullptr, q, k, v, g, beta, out, Tile, kHeads, kDim, kDim};
+    scan_rows<Tile, ScanMode::Draft>(a, blockIdx.x, blockIdx.y, s, state);
+}
+
+// Replay needs no attention output. The final block of each head restores
+// its three rings directly from the snapshot and the accepted raw samples.
+__device__ void replay_prefix(const float* snapshot, float* state, const KdaReplay& r, int rows, int keep,
+                              int layer, int head, int block, ScanStorage<kDraftBlock>& s) {
+    constexpr int matrix = kInner * kDim;
+    const int stride = rows * kInner;
+    if (block == kDim / (kWarps * kRowsPerWarp)) {
+        const int c = head * kDim + threadIdx.x;
+        const int rings = kKdaLayers * matrix + layer * 9 * kInner + c;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            const int t = keep + j % 3 - 3;
+            state[rings + j * kInner] = t < 0 ? snapshot[rings + (j + keep) * kInner]
+                                             : r.raw[(j / 3) * stride + t * kInner + c];
+        }
+        return;
+    }
+    const Scan a{state + layer * matrix, nullptr, r.front + stride, r.front + 2 * stride,
+                 r.front + 3 * stride, r.beta, nullptr, keep, kHeads, kDim, kDim};
+    scan_rows<kDraftBlock, ScanMode::Replay>(a, head, block, s, snapshot + layer * matrix);
+}
+
+__global__ void replay_kernel(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep) {
+    __shared__ ScanStorage<kDraftBlock> s;
+    replay_prefix(snapshot, state, replay[blockIdx.z], rows, keep, blockIdx.z, blockIdx.x, blockIdx.y, s);
 }
 
 __device__ void norm_row(const float* o, const float* z, const float* w, float* out, int row, int dim, float eps) {
@@ -279,7 +326,14 @@ void kda_front(const float* q_in, const float* k_in, const float* v_in, const fl
     if (T <= 0 || n_heads <= 0 || head_dim <= 0 || head_dim > kDim) return;
     const Front a{{q_in, q_conv, conv_q, q_out}, {k_in, k_conv, conv_k, k_out}, {v_in, v_conv, conv_v, v_out},
                   f_in, b_in, a_neg, dt_bias, g_out, beta_out, T, n_heads, head_dim, update_ring};
-    front_kernel<<<dim3(T > 3 ? T - 2 : 1, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
+    if (!update_ring) draft_front_kernel<<<dim3(T, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
+    else front_kernel<<<dim3(T > 3 ? T - 2 : 1, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
+}
+
+void kda_replay_prefix(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep, void* stream) {
+    static_assert(kWarps * 32 == kDim);
+    const dim3 grid(kHeads, kDim / (kWarps * kRowsPerWarp) + 1, kKdaLayers);
+    replay_kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(snapshot, state, replay, rows, keep);
 }
 
 void kda_scan(float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
@@ -290,6 +344,13 @@ void kda_scan(float* state, const float* q, const float* k, const float* v, cons
     const dim3 grid(n_heads, (dv + tile - 1) / tile);
     if (T == 1) scan_kernel<1><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a);
     else scan_kernel<8><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a);
+}
+
+void kda_draft_scan(const float* state, const float* q, const float* k, const float* v, const float* g,
+                    const float* beta, float* out, bool masks, void* stream) {
+    const dim3 grid(kHeads, kDim / (kWarps * kRowsPerWarp));
+    const auto kernel = masks ? draft_scan_kernel<kDecodeMax> : draft_scan_kernel<1>;
+    kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(state, q, k, v, g, beta, out);
 }
 
 void kda_norm(const float* o, const float* z, const float* w, float* out, int n_rows, int head_dim, float eps, void* stream) {
