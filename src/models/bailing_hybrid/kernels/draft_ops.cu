@@ -312,6 +312,22 @@ __global__ void route_kernel(const int32_t* ids, const float* weights, const uns
     route_column(ids, weights, experts, rows, top, ptr, start, groups, dst, tok, repeated, threadIdx.x);
 }
 
+__device__ void gather_fp8_row(const uint4* src, const float* scales, const uint16_t* bf16, const int32_t* ids,
+                               uint4* dst, float* dst_scales, uint16_t* dst_bf16, int width, int row) {
+    const int id = ids[row];
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        dst[(size_t) row * width + i] = src[(size_t) id * width + i];
+    if (!threadIdx.x) {
+        dst_scales[row] = scales[id];
+        dst_bf16[row] = bf16[id];
+    }
+}
+
+__global__ void gather_fp8_kernel(const uint4* src, const float* scales, const uint16_t* bf16, const int32_t* ids,
+                                  uint4* dst, float* dst_scales, uint16_t* dst_bf16, int width) {
+    gather_fp8_row(src, scales, bf16, ids, dst, dst_scales, dst_bf16, width, blockIdx.x);
+}
+
 constexpr int kArgWarps = 32;
 
 struct ArgPartials {
@@ -350,14 +366,15 @@ __global__ void argmax_kernel(const float* logits, int vocab, ArgPartials* work)
 }
 
 // A warp owns the same 32 strided sums irrespective of its block.
-__device__ void probability_part(const float* x, int vocab, ArgPartials& work, int32_t* ids, int warp) {
+__device__ void probability_part(const float* x, int vocab, ArgPartials& work, int32_t* ids,
+                                 const int32_t* vocab_map, int warp) {
     const int lane = threadIdx.x & 31;
     const float best = work.maxima[lane];
     const float peak = tc::warp_max(best);
     if (warp == 0) {
         const int id = work.winners[lane];
         const int winner = __reduce_min_sync(tc::kFullWarpMask, best == peak ? id : vocab);
-        if (!lane) *ids = winner;
+        if (!lane) *ids = vocab_map && winner < vocab ? vocab_map[winner] : winner;
     }
     float sum = 0.f;
 #pragma unroll 8
@@ -366,8 +383,9 @@ __device__ void probability_part(const float* x, int vocab, ArgPartials& work, i
     if (!lane) work.sums[warp] = sum;
 }
 
-__global__ void probability_kernel(const float* logits, int vocab, ArgPartials* work, int32_t* ids) {
-    probability_part(logits + (size_t) blockIdx.y * vocab, vocab, work[blockIdx.y], ids + blockIdx.y, blockIdx.x);
+__global__ void probability_kernel(const float* logits, int vocab, ArgPartials* work, int32_t* ids,
+                                   const int32_t* vocab_map) {
+    probability_part(logits + (size_t) blockIdx.y * vocab, vocab, work[blockIdx.y], ids + blockIdx.y, vocab_map, blockIdx.x);
 }
 
 __device__ void finish_probability(const ArgPartials& work, float* conf) {
@@ -449,15 +467,25 @@ void draft_route(const int32_t* ids, const float* weights, const unsigned long l
                                                       dst, tok, repeated);
 }
 
+void gather_fp8_rows(const uint8_t* src_codes, const float* src_scales, const uint16_t* src_scales_bf16,
+                     const int32_t* ids, uint8_t* dst_codes, float* dst_scales, uint16_t* dst_scales_bf16,
+                     int n_rows, int cols, void* stream) {
+    if (n_rows <= 0) return;
+    if (cols <= 0 || cols % 16) throw std::invalid_argument("invalid draft head width");
+    gather_fp8_kernel<<<n_rows, kHidden / 16, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint4*>(src_codes), src_scales, src_scales_bf16, ids,
+        reinterpret_cast<uint4*>(dst_codes), dst_scales, dst_scales_bf16, cols / 16);
+}
+
 void draft_argmax_prob(const float* logits, int rows, int vocab, int32_t* out_ids, float* out_conf,
-                       void* scratch, void* stream) {
+                       void* scratch, void* stream, const int32_t* vocab_map) {
     static_assert(sizeof(ArgPartials) == 96 * sizeof(float));
     auto* work = static_cast<ArgPartials*>(scratch);
     if (rows <= 0 || vocab <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
     const dim3 grid(kArgWarps, rows);
     argmax_kernel<<<grid, kThreads, 0, s>>>(logits, vocab, work);
-    probability_kernel<<<grid, 32, 0, s>>>(logits, vocab, work, out_ids);
+    probability_kernel<<<grid, 32, 0, s>>>(logits, vocab, work, out_ids, vocab_map);
     finish_kernel<<<rows, 32, 0, s>>>(work, out_conf);
 }
 

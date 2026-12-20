@@ -342,8 +342,8 @@ __global__ void merge_kernel(Partials p, float* out, bool rotated, float* m, flo
     merge_row(p, p.splits, blockIdx.x, out, rotated, m, l);
 }
 
-// Four QK slices contribute to each score. Decode can split the 32 keys
-// further across warps, while prefill shares them across four queries.
+// Four QK slices contribute to each score. A single query splits the keys
+// across two sets of warps. Multiple queries share one staged KV tile.
 constexpr int kQTokens = 4, kHeads = 16, kCells = 32, kStride = kWidth + 8, kProbStride = kCells + 8;
 constexpr int kSlices = 4, kSlice = kWidth / kSlices, kThreads = 32 * kQTokens * kSlices;
 constexpr int kQShared = 3, kDecodeWarps = 8, kDecodeThreads = 32 * kDecodeWarps;
@@ -356,11 +356,16 @@ struct TileStorage {
     float alpha[Tokens][kHeads], denom[Tokens][kHeads];
 };
 
-struct PrefillStorage {
+struct QueryStorage {
     TileStorage<kQTokens> tile;
     uint4 q[kQShared][kThreads];
 };
-static_assert(sizeof(PrefillStorage) <= 99 * 1024 && sizeof(TileStorage<1>) <= 48 * 1024);
+static_assert(sizeof(QueryStorage) <= 99 * 1024 && sizeof(TileStorage<1>) <= 48 * 1024);
+
+__device__ __forceinline__ int split_span(int n, int splits) {
+    const int tiles = (n + kCells - 1) / kCells;
+    return ((tiles + splits - 1) / splits) * kCells;
+}
 
 __device__ __forceinline__ uint32_t pack_pair(float2 v) {
     const __half2 x = __halves2half2(mma::f32_to_h_clamped(v.x), mma::f32_to_h_clamped(v.y));
@@ -399,10 +404,11 @@ __device__ __forceinline__ uint4 scaled8(uint32_t bits, __half2 scale) {
     return make_uint4(a.x, a.y, b.x, b.y);
 }
 
+template<int Threads>
 __device__ __forceinline__ void stage_nvfp4(const Nvfp4Row* rows, int count, uint16_t kv[][kStride], int tid) {
     // Each vector covers two blocks with distinct scales.
 #pragma unroll 1
-    for (int i = tid; i < kCells * (kRank / 32); i += kDecodeThreads) {
+    for (int i = tid; i < kCells * (kRank / 32); i += Threads) {
         const int r = i / (kRank / 32), j = i % (kRank / 32);
         uint4 bits = {};
         float2 scale = {};
@@ -422,42 +428,70 @@ __device__ __forceinline__ void stage_nvfp4(const Nvfp4Row* rows, int count, uin
         dst[3] = scaled8(bits.w, y);
     }
 #pragma unroll
-    for (int i = tid; i < kCells * (kRope / 8); i += kDecodeThreads) {
+    for (int i = tid; i < kCells * (kRope / 8); i += Threads) {
         const int r = i / (kRope / 8), j = i % (kRope / 8);
         reinterpret_cast<uint4*>(kv[r] + kRank)[j] =
             r < count ? reinterpret_cast<const uint4*>(rows[r].rope)[j] : make_uint4(0, 0, 0, 0);
     }
 }
 
-template<int Mode, int Tokens>
+// Copy the next compressed tile into the score buffer while PV uses the
+// expanded tile. The first barrier of the next iteration protects both.
+template<int Threads>
+__device__ __forceinline__ void copy_nvfp4(const Nvfp4Row* rows, int count, Nvfp4Row* dst, int tid) {
+    constexpr int vectors = sizeof(Nvfp4Row) / sizeof(uint4);
+#pragma unroll
+    for (int i = tid; i < kCells * vectors; i += Threads) {
+        const bool valid = i < count * vectors;
+        tc::cp_async_zfill<16, tc::Cache::cg>(reinterpret_cast<uint4*>(dst) + i,
+            reinterpret_cast<const uint4*>(rows) + (valid ? i : 0), valid ? 16 : 0);
+    }
+    tc::cp_commit();
+}
+
+// A signed integer reduction preserves the order of finite scores and -inf.
+__device__ __forceinline__ float score_max(float score) {
+    const int bits = __float_as_int(score);
+    const int peak = __reduce_max_sync(kMask, bits ^ ((bits >> 31) & 0x7fffffff));
+    return __int_as_float(peak ^ ((peak >> 31) & 0x7fffffff));
+}
+
+template<int Mode, bool Decode = true, int Tokens>
 __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>& s,
                          uint4 (*shared_q)[kThreads], Partials p, int split) {
-    constexpr bool decode = Tokens == 1;
-    constexpr int warps = decode ? kDecodeWarps : kSlices, cols = kRank / warps;
-    constexpr int keys = kCells / (warps / kSlices), shared = decode ? 0 : kQShared;
+    constexpr bool single = Tokens == 1, multi = Decode && !single;
+    constexpr int warps = single ? kDecodeWarps : kSlices, cols = kRank / warps;
+    constexpr int threads = Tokens * warps * 32;
+    constexpr int keys = kCells / (warps / kSlices), shared = Tokens == kQTokens ? kQShared : 0;
     static_assert(keys % 16 == 0 && kHeads % warps == 0);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int group = lane >> 2, pair = (lane & 3) * 2, id = lane >> 3, r8 = lane & 7;
     const int token = warp / warps, w = warp % warps, t = t0 + token;
     const int slice = w % kSlices, key0 = (w / kSlices) * keys;
     const size_t row0 = (size_t) t * a.heads + h0;
-    const int limit = decode ? a.pos.at(a.fixed_prefix ? 0 : t0) + 1 : a.pos.host + min(t0 + Tokens, T);
+    const int last = single ? t0 : min(t0 + Tokens, T) - 1;
+    const int limit = Decode ? a.pos.at(a.fixed_prefix ? 0 : last) + 1 : a.pos.host + last + 1;
     int first = 0, n = min(limit, a.pos.capacity);
-    if constexpr (decode) {
-        const int tiles = (n + kCells - 1) / kCells;
-        const int span = ((tiles + p.splits - 1) / p.splits) * kCells;
+    if constexpr (Decode) {
+        const int span = split_span(n, p.splits);
         first = split * span;
         n = min(first + span, n);
         if (first >= n) {
-            if (tid < kHeads && h0 + tid < a.heads) {
-                const size_t part = (row0 + tid) * p.splits + split;
+            const int h = single ? tid : tid % (warps * 32);
+            if ((single || t < T) && h < kHeads && h0 + h < a.heads) {
+                const size_t part = (row0 + h) * p.splits + split;
                 p.stats[2 * part] = -INFINITY;
                 p.stats[2 * part + 1] = 0.f;
             }
             return;
         }
     }
-    const int end = decode ? n : min(a.pos.host + t + 1, n);
+    int end = n;
+    if constexpr (!Decode) end = min(a.pos.host + t + 1, n);
+    if constexpr (multi) {
+        if (t >= T) end = first;
+        else if (!a.fixed_prefix) end = min(a.pos.at(t) + 1, n);
+    }
 
     uint4 q[kSlice / 16 - shared];
 #pragma unroll
@@ -491,10 +525,27 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
         m[i] = -INFINITY;
         if (!lane) s.denom[token][w * (kHeads / warps) + i] = 0.f;
     }
+    constexpr bool pipeline = multi && Mode == kKvModeNvfp4;
+    auto* packed = reinterpret_cast<Nvfp4Row*>(s.scores);
+    const auto* rows = static_cast<const Nvfp4Row*>(a.cache);
+    if constexpr (pipeline) {
+        static_assert(sizeof(s.scores) >= kCells * sizeof(Nvfp4Row));
+        copy_nvfp4<threads>(rows + first, n - first, packed, tid);
+    }
     for (int base = first; base < n; base += kCells) {
+        if constexpr (pipeline) {
+            // A partial group has less PV work to hide the next copy.
+            const int start = base + kCells;
+            const int offset = tid * 128;
+            if (t0 + Tokens > T && offset < min(n - start, kCells) * int(sizeof(Nvfp4Row)))
+                asm volatile("prefetch.global.L2 [%0];" :: "l"(reinterpret_cast<const char*>(rows + start) + offset));
+            tc::cp_wait<0>();
+        }
         __syncthreads();
-        if constexpr (decode && Mode == kKvModeFp16) {
-            constexpr int lanes = kDecodeThreads / kCells;
+        if constexpr (pipeline) {
+            stage_nvfp4<threads>(packed, kCells, s.kv, tid);
+        } else if constexpr (Decode && Mode == kKvModeFp16) {
+            constexpr int lanes = threads / kCells;
             const int r = tid / lanes;
             const bool valid = base + r < n;
             const auto* src = static_cast<const uint4*>(a.cache) + (size_t) (valid ? base + r : base) * (kWidth / 8);
@@ -503,11 +554,11 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
                 tc::cp_async_zfill<sizeof(uint4), tc::Cache::cg>(s.kv[r] + j * 8, src + j, valid ? sizeof(uint4) : 0);
             tc::cp_commit();
             tc::cp_wait<0>();
-        } else if constexpr (decode && Mode == kKvModeNvfp4) {
-            stage_nvfp4(static_cast<const Nvfp4Row*>(a.cache) + base, n - base, s.kv, tid);
+        } else if constexpr (Decode && Mode == kKvModeNvfp4) {
+            stage_nvfp4<threads>(rows + base, n - base, s.kv, tid);
         } else {
-#pragma unroll (decode ? 3 : 1)
-            for (int i = tid; i < kCells * (kWidth / 8); i += Tokens * warps * 32) {
+#pragma unroll (single ? 3 : 1)
+            for (int i = tid; i < kCells * (kWidth / 8); i += threads) {
                 const int r = i / (kWidth / 8), j = i % (kWidth / 8);
                 reinterpret_cast<uint4*>(s.kv[r])[j] =
                     base + r < n ? load8<Mode>(a, base + r, j) : make_uint4(0, 0, 0, 0);
@@ -515,51 +566,67 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
         }
         __syncthreads();
 
-        float dot[keys / 8][4] = {};
+        // Inactive warps still stage KV and reach every barrier. Skipping their
+        // math also leaves empty splits at m = -inf, denom = 0.
+        const bool active = !multi || base < end;
+        if (active) {
+            float dot[keys / 8][4] = {};
+            // Limit live fragments alongside the full stripe of accumulators.
+#pragma unroll (Tokens == 5 ? 1 : kSlice / 16)
+            for (int j = 0; j < kSlice / 16; ++j) {
+                const uint4 v = j < shared ? shared_q[j][tid] : q[j - shared];
+                const uint32_t frag[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < kSlice / 16; ++j) {
-            const uint4 v = j < shared ? shared_q[j][tid] : q[j - shared];
-            const uint32_t frag[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-            for (int r = 0; r < keys; r += 16) {
-                uint32_t b[4];
-                mma::ldsm4(b, s.kv[key0 + r + (id >> 1) * 8 + r8] + slice * kSlice + 16 * j + (id & 1) * 8);
-                mma::mma16816h(dot[r / 8], frag, b[0], b[1]);
-                mma::mma16816h(dot[r / 8 + 1], frag, b[2], b[3]);
+                for (int r = 0; r < keys; r += 16) {
+                    uint32_t b[4];
+                    mma::ldsm4(b, s.kv[key0 + r + (id >> 1) * 8 + r8] + slice * kSlice + 16 * j + (id & 1) * 8);
+                    mma::mma16816h(dot[r / 8], frag, b[0], b[1]);
+                    mma::mma16816h(dot[r / 8 + 1], frag, b[2], b[3]);
+                }
             }
-        }
-        // Permute eight-cell groups by head to spread stores across banks.
+            // Permute eight-cell groups by head to spread stores across banks.
 #pragma unroll
-        for (int j = 0; j < keys / 8; ++j)
+            for (int j = 0; j < keys / 8; ++j)
 #pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                const int h = group + i * 8;
-                const int col = (key0 + j * 8 + pair) ^ ((h & 3) * 8);
-                *reinterpret_cast<float2*>(&s.scores[token][slice][h][col]) = make_float2(dot[j][2 * i], dot[j][2 * i + 1]);
-            }
-        __syncthreads();
-
-#pragma unroll
-        for (int i = 0; i < kHeads / warps; ++i) {
-            const int h = w * (kHeads / warps) + i;
-            const int col = lane ^ ((h & 3) * 8);
-            const bool valid = base + lane < end;
-            const auto& scores = s.scores[token];
-            const float dot0 = scores[0][h][col] + scores[1][h][col];
-            const float dot1 = scores[2][h][col] + scores[3][h][col];
-            const float score = valid ? (dot0 + dot1) * a.scale : -INFINITY;
-            const float next = fmaxf(m[i], warp_max(score)), rescale = expf(m[i] - next);
-            const float weight = valid ? expf(score - next) : 0.f;
-            const float sum = warp_sum(weight);
-            m[i] = next;
-            s.prob[token][h][lane] = __half_as_ushort(__float2half_rn(weight));
-            if (!lane) {
-                s.alpha[token][h] = rescale;
-                s.denom[token][h] = fmaf(s.denom[token][h], rescale, sum);
-            }
+                for (int i = 0; i < 2; ++i) {
+                    const int h = group + i * 8;
+                    const int col = (key0 + j * 8 + pair) ^ ((h & 3) * 8);
+                    *reinterpret_cast<float2*>(&s.scores[token][slice][h][col]) =
+                        make_float2(dot[j][2 * i], dot[j][2 * i + 1]);
+                }
         }
         __syncthreads();
 
+        if (active) {
+#pragma unroll
+            for (int i = 0; i < kHeads / warps; ++i) {
+                const int h = w * (kHeads / warps) + i;
+                const int col = lane ^ ((h & 3) * 8);
+                const bool valid = base + lane < end;
+                const auto& scores = s.scores[token];
+                const float dot0 = scores[0][h][col] + scores[1][h][col];
+                const float dot1 = scores[2][h][col] + scores[3][h][col];
+                const float score = valid ? (dot0 + dot1) * a.scale : -INFINITY;
+                const float next = fmaxf(m[i], multi ? score_max(score) : warp_max(score));
+                const float rescale = expf(m[i] - next);
+                const float weight = valid ? expf(score - next) : 0.f;
+                const float sum = warp_sum(weight);
+                m[i] = next;
+                s.prob[token][h][lane] = __half_as_ushort(__float2half_rn(weight));
+                if (!lane) {
+                    s.alpha[token][h] = rescale;
+                    s.denom[token][h] = fmaf(s.denom[token][h], rescale, sum);
+                }
+            }
+        }
+        __syncthreads();
+
+        if constexpr (pipeline) {
+            const int next = base + kCells;
+            if (next < n) copy_nvfp4<threads>(rows + next, n - next, packed, tid);
+        }
+
+        if (!active) continue;
         // Each warp updates a stripe of latent columns for all heads of its token.
 #pragma unroll
         for (int j = 0; j < cols / 8; ++j)
@@ -578,30 +645,30 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
             }
         }
     }
-    if constexpr (decode) {
+    if constexpr (Decode) {
 #pragma unroll
         for (int i = 0; i < kHeads / warps; ++i) {
             const int h = w * (kHeads / warps) + i;
-            if (!lane && h0 + h < a.heads) {
+            if (!lane && (single || t < T) && h0 + h < a.heads) {
                 const size_t part = (row0 + h) * p.splits + split;
                 p.stats[2 * part] = m[i];
                 p.stats[2 * part + 1] = s.denom[token][h];
             }
         }
     }
-    if (t >= T) return;
+    if (t >= T || (multi && first >= end)) return;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int h = group + 8 * i;
-        const float inv = decode ? 1.f : 1.f / s.denom[token][h];
+        const float inv = Decode ? 1.f : 1.f / s.denom[token][h];
 #pragma unroll
         for (int j = 0; j < cols / 8; j += 2) {
             float2 lo = make_float2(acc[j][2 * i] * inv, acc[j][2 * i + 1] * inv);
             float2 hi = make_float2(acc[j + 1][2 * i] * inv, acc[j + 1][2 * i + 1] * inv);
-            if constexpr (!decode && Mode == kKvModeNvfp4) fwht16_mma(lo, hi, lane);
+            if constexpr (!Decode && Mode == kKvModeNvfp4) fwht16_mma(lo, hi, lane);
             if (h0 + h < a.heads) {
                 const size_t row = row0 + h;
-                float* dst = decode ? p.values + (row * p.splits + split) * kRank : a.out + row * kRank;
+                float* dst = Decode ? p.values + (row * p.splits + split) * kRank : a.out + row * kRank;
                 dst += w * cols + 8 * j + pair;
                 *reinterpret_cast<float2*>(dst) = lo;
                 *reinterpret_cast<float2*>(dst + 8) = hi;
@@ -616,24 +683,55 @@ __global__ void __launch_bounds__(kDecodeThreads, 2) decode_kernel(Attention a, 
     absorbed<Mode>(a, blockIdx.z, blockIdx.z + 1, blockIdx.y * kHeads, tile, nullptr, p, blockIdx.x);
 }
 
-// The prefix is common to every draft query. Skip trailing empty splits
-// without changing split boundaries or the order of the live partials.
-__global__ void draft_merge_kernel(Partials p, Position pos, float* out, bool rotated, float* m, float* l) {
-    const int tiles = (min(pos.at(0) + 1, pos.capacity) + kCells - 1) / kCells;
-    const int span = max(1, (tiles + p.splits - 1) / p.splits);
-    merge_row(p, (tiles + span - 1) / span, blockIdx.x, out, rotated, m, l);
+template<int Mode, int Tokens>
+__global__ void __launch_bounds__(Tokens * kSlices * 32, 1) decode_mq_kernel(Attention a, Partials p, int T) {
+    extern __shared__ uint4 storage[];
+    auto& tile = *reinterpret_cast<TileStorage<Tokens>*>(storage);
+    auto* q = Tokens == kQTokens ? reinterpret_cast<QueryStorage*>(storage)->q : nullptr;
+    absorbed<Mode>(a, blockIdx.z * Tokens, T, blockIdx.y * kHeads, tile, q, p, blockIdx.x);
+}
+
+// The group sets the split span, but only the token's visible keys count.
+template<int Tokens>
+__global__ void merge_mq_kernel(Partials p, Attention a, int T, bool rotated, float* m, float* l) {
+    const int t = a.fixed_prefix ? 0 : blockIdx.x / a.heads;
+    const int last = a.fixed_prefix ? 0 : min((t / Tokens + 1) * Tokens, T) - 1;
+    const int span = max(1, split_span(min(a.pos.at(last) + 1, a.pos.capacity), p.splits));
+    const int end = min(a.pos.at(t) + 1, a.pos.capacity);
+    merge_row(p, (end + span - 1) / span, blockIdx.x, a.out, rotated, m, l);
+}
+
+template<int Mode, int Tokens>
+void launch_decode_tiles(Attention a, Partials p, int T, cudaStream_t stream) {
+    const dim3 grid(p.splits, (a.heads + kHeads - 1) / kHeads, (T + Tokens - 1) / Tokens);
+    if constexpr (Tokens == 1) {
+        decode_kernel<Mode><<<grid, kDecodeThreads, 0, stream>>>(a, p);
+    } else {
+        constexpr size_t bytes = Tokens == kQTokens ? sizeof(QueryStorage) : sizeof(TileStorage<Tokens>);
+        static_assert(bytes <= 99 * 1024);
+        static mma::MmaSmemCache cache;
+        if (!mma::mma_smem_ready(cache, decode_mq_kernel<Mode, Tokens>, bytes))
+            throw std::runtime_error("MLA decode cannot reserve shared memory");
+        decode_mq_kernel<Mode, Tokens><<<grid, Tokens * kSlices * 32, bytes, stream>>>(a, p, T);
+    }
+}
+
+template<int Tokens>
+void launch_decode_group(Attention a, Partials p, int T, int mode, float* m, float* l, cudaStream_t stream) {
+    if (mode == kKvModeNvfp4) launch_decode_tiles<kKvModeNvfp4, Tokens>(a, p, T, stream);
+    else if (mode == kKvModeFp8) launch_decode_tiles<kKvModeFp8, Tokens>(a, p, T, stream);
+    else launch_decode_tiles<kKvModeFp16, Tokens>(a, p, T, stream);
+    if constexpr (Tokens == 1)
+        merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.out, mode == kKvModeNvfp4, m, l);
+    else
+        merge_mq_kernel<Tokens><<<T * a.heads, kRank / 2, 0, stream>>>(p, a, T, mode == kKvModeNvfp4, m, l);
 }
 
 void launch_decode(Attention a, int T, int mode, float* values, int splits, float* m, float* l, cudaStream_t stream) {
     const Partials p{values, values + (size_t) T * a.heads * splits * kRank, splits};
-    const dim3 grid(splits, (a.heads + kHeads - 1) / kHeads, T);
-    if (mode == kKvModeNvfp4) decode_kernel<kKvModeNvfp4><<<grid, kDecodeThreads, 0, stream>>>(a, p);
-    else if (mode == kKvModeFp8) decode_kernel<kKvModeFp8><<<grid, kDecodeThreads, 0, stream>>>(a, p);
-    else decode_kernel<kKvModeFp16><<<grid, kDecodeThreads, 0, stream>>>(a, p);
-    if (a.fixed_prefix)
-        draft_merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.pos, a.out, mode == kKvModeNvfp4, m, l);
-    else
-        merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.out, mode == kKvModeNvfp4, m, l);
+    if (T == 1) launch_decode_group<1>(a, p, T, mode, m, l, stream);
+    else if (T <= kQTokens) launch_decode_group<kQTokens>(a, p, T, mode, m, l, stream);
+    else launch_decode_group<5>(a, p, T, mode, m, l, stream);
 }
 
 struct DraftBlock {
@@ -694,17 +792,17 @@ __global__ void draft_kernel(DraftBlock a) {
 
 template<int Mode>
 __global__ void __launch_bounds__(kThreads) prefill_kernel(Attention a, int T) {
-    extern __shared__ PrefillStorage sm[];
-    absorbed<Mode>(a, blockIdx.x * kQTokens, T, blockIdx.y * kHeads, sm[0].tile, sm[0].q, {}, 0);
+    extern __shared__ QueryStorage sm[];
+    absorbed<Mode, false>(a, blockIdx.x * kQTokens, T, blockIdx.y * kHeads, sm[0].tile, sm[0].q, {}, 0);
 }
 
 template<int Mode>
 void launch_prefill(Attention a, int T, cudaStream_t stream) {
     static mma::MmaSmemCache cache;
-    if (!mma::mma_smem_ready(cache, prefill_kernel<Mode>, sizeof(PrefillStorage)))
+    if (!mma::mma_smem_ready(cache, prefill_kernel<Mode>, sizeof(QueryStorage)))
         throw std::runtime_error("MLA prefill cannot reserve shared memory");
     const dim3 grid((T + kQTokens - 1) / kQTokens, (a.heads + kHeads - 1) / kHeads);
-    prefill_kernel<Mode><<<grid, kThreads, sizeof(PrefillStorage), stream>>>(a, T);
+    prefill_kernel<Mode><<<grid, kThreads, sizeof(QueryStorage), stream>>>(a, T);
 }
 
 __device__ __forceinline__ uint32_t pack_bf(float x, float y) {

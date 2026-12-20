@@ -277,6 +277,7 @@ size_t Session::Scratch::layout(int context, bool draft_on, core::DeviceArena* a
     take(a4h, fp4::a4_bytes(pairs, kFF, kExperts));
     take(gsx, rows);
     take(gsh, fp4::scale_count(pairs, kExperts));
+    static_assert(kDraftBlock <= kWindow + 1 - kDecodeMax);   // draft logits fit before the captured verify rows
     take(logits, (kWindow + 1) * kVocab);
     take(lp, bk::row_logprobs_scratch_floats(kWindow, kVocab) + kWindow * bk::kLogprobStride);
     take(pick, kWindow);
@@ -699,10 +700,9 @@ void Session::layers(Pass p, int first, int end, int rows, int pos, const DraftW
     }
 }
 
-void Session::head(const float* h, int rows, float* logits) {
-    const auto& w = m_.weights();
-    wg::norm_pack(h, w.output_norm, kEps, kHidden, rows, s_.act, nullptr, stream_);
-    decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.output, logits)}, rows);
+void Session::head(const Fp8Matrix& output, const float* h, int rows, float* logits) {
+    wg::norm_pack(h, m_.weights().output_norm, kEps, kHidden, rows, s_.act, nullptr, stream_);
+    decode_product(wg::Format::F8, kHidden, {fp8_matrix(output, logits)}, rows);
 }
 
 void Session::forward(int rows, int pos, bool prompt, bool want_head) {
@@ -718,7 +718,7 @@ void Session::forward(int rows, int pos, bool prompt, bool want_head) {
     if (want_head) {
         ScopedProf _p(kProfLmHead, prompt, stream_);
         // A width has one captured head. Tail-only draws select its last row outside the graph.
-        head(s_.h, rows, s_.logits + graph_logits_offset() * kVocab);
+        head(m_.weights().output, s_.h, rows, s_.logits + graph_logits_offset() * kVocab);
     }
     if (g_prof.active) {
         if (prompt) g_prof.report_and_reset(pos, rows);
@@ -982,8 +982,9 @@ void Session::draft_step() {
                      ctrl->ids[0], ctrl->probs[0], ctrl->hit, ctrl->hint, d_.h + kHidden, d_.init_work,
                      kDraftBlock, kHidden, kVocab, kDraftDonorK, kEps, stream_);
     layers(p, kDraftCoreStart, kLayers, kDecodeMax, 0, &w);
-    head(d_.h + kHidden, kDraftBlock, s_.logits);
-    draft_argmax_prob(s_.logits, kDraftBlock, kVocab, d_.result->ids, d_.result->conf, d_.work, stream_);
+    head(m_.draft_output(), d_.h + kHidden, kDraftBlock, s_.logits);
+    draft_argmax_prob(s_.logits, kDraftBlock, m_.draft_vocab_size(), d_.result->ids, d_.result->conf,
+                      d_.work, stream_, m_.draft_vocab_ids());
     if (cudaMemcpyAsync(draft_output_host_, d_.result, sizeof(DraftOutput), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
         throw std::runtime_error("draft output transfer failed");
 }
@@ -1125,6 +1126,7 @@ model::Result Session::set_low_memory(bool, int64_t& slots) {
 std::string Session::info_words() const {
     const char* format = kv_mode_ == kKvModeNvfp4 ? "nvfp4" : kv_mode_ == kKvModeFp8 ? "fp8" : "fp16";
     return std::string("kv=") + format + " kv_bytes=" + std::to_string(cells_bytes(context_)) +
+           " draft_vocab=" + std::to_string(m_.draft_vocab_size()) +
            " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
            " expert_bytes=" + std::to_string(kExpertBytes) + " host_weight_bytes=0 host_embedding_bytes=0 " +
            program::spill_words({0, kRouted, 0});

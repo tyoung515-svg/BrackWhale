@@ -111,8 +111,9 @@ std::size_t mla_decode_workspace_bytes(int max_T, int n_heads, int kv_rank, int 
 
 /// Absorbed causal MLA decode attention over the compressed cache.
 /// Supports full 131072 context via 2-stage split-K FlashDecoding merge (NO 8192 cap).
-/// CUDA-graph safe when pos0_dev != nullptr: reads start pos from device memory and launches
-/// a fixed max_splits grid (unused splits exit immediately).
+/// With pos0_dev, graph replay reads the start position on the device. Queries in a
+/// group share KV loads and split boundaries. Each token t sees only rows through
+/// pos0 + t. Empty splits have max = -inf and sum = 0.
 ///
 /// Layouts:
 ///   q_abs  : [T][n_heads][kv_rank] FP32
@@ -141,8 +142,8 @@ void mla_decode_attend(const float* q_abs,
 
 std::size_t mla_draft_workspace_bytes(int B, int n_heads, int kv_rank, int max_splits);
 
-/// Queries and outputs contain the clean anchor followed by B masks. The anchor attends
-/// only to cache rows 0 through pos0. The masks also attend to all B masked rows.
+/// B counts masks only. All 1+B queries share the cache prefix from 0 through pos0.
+/// The anchor attends only to that prefix. The masks also attend to all B masked rows.
 /// W_uv is the same BF16 projection as in mla_project_v. k_blk_rope is shared across heads.
 /// work holds mla_draft_workspace_bytes bytes. o_out is [1+B][n_heads][v_dim] FP32 and
 /// may reuse q_nope when v_dim == nope_dim <= kv_rank.

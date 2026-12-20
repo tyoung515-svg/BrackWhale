@@ -1,6 +1,7 @@
 #include "models/bailing_hybrid/model.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/program/options.hpp"
 #include "program/tokenizer/unicode_flags.hpp"
 
@@ -11,6 +12,7 @@ namespace {
 
 struct Options final : program::CommonOptions {
     bool capture = true;
+    std::string draft_vocab;
 };
 
 class Adapter final : public model::ModelAdapter {
@@ -24,10 +26,12 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"nvfp4"}}; }
 
     std::unique_ptr<program::CommonOptions> make_options() const override { return std::make_unique<Options>(); }
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs&, program::CommonOptions& o,
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o,
                     int&) const override {
-        if (row.id != model::Flag::no_capture) return false;
-        static_cast<Options&>(o).capture = false;
+        auto& options = static_cast<Options&>(o);
+        if (row.id == model::Flag::no_capture) options.capture = false;
+        else if (row.id == model::Flag::draft_vocab) options.draft_vocab = value.text;
+        else return false;
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
@@ -49,14 +53,17 @@ public:
 
     // The CLI calls run then start on the same thread. LoadRequest has no model-specific options.
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>&) const override {
-        capture_ = static_cast<const Options&>(o).capture;
+        const auto& options = static_cast<const Options&>(o);
+        capture_ = options.capture;
+        draft_vocab_ = options.draft_vocab;
         return std::nullopt;
     }
     std::unique_ptr<model::LoadedModel> make_model() const override {
-        return std::make_unique<Model>(std::exchange(capture_, true));
+        return std::make_unique<Model>(std::exchange(capture_, true), std::exchange(draft_vocab_, {}));
     }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override {
-        bailing_hybrid::plan_memory(ask, out);
+        const auto* options = dynamic_cast<const Options*>(ask.o);
+        bailing_hybrid::plan_memory(ask, out, options ? options->draft_vocab : "");
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", kArch}; }
@@ -77,6 +84,7 @@ public:
 
 private:
     inline static thread_local bool capture_ = true;
+    inline static thread_local std::string draft_vocab_;
 };
 
 }  // namespace

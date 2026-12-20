@@ -3,21 +3,25 @@
 #include "models/bailing_hybrid/pack.hpp"
 #include "basalt/core/device.hpp"
 
+#include <utility>
+
 namespace basalt::models::bailing_hybrid {
 
 class Model final : public model::LoadedModel {
 public:
-    explicit Model(bool capture) : capture_(capture) {}
+    explicit Model(bool capture, std::string draft_vocab = {})
+        : draft_vocab_file_(std::move(draft_vocab)), capture_(capture) {}
     const model::ModelDesc& desc() const override { return pack_.desc; }
     int64_t context() const override { return context_; }
     const Weights& weights() const { return weights_; }
     static constexpr size_t kMlaSplitBytes = kMlaLayers * 2 * kInner * kRank * sizeof(uint16_t);
-    uint64_t weight_bytes() const {
-        return pack_.weight_bytes() + kMlaSplitBytes + (draft_on() ? pack_.draft_weight_bytes() : 0);
-    }
+    uint64_t weight_bytes() const;
     bool draft_on() const { return spec_window_ > 1; }
     int spec_window() const { return spec_window_; }
     const DraftWeights& draft_weights() const { return draft_weights_; }
+    const Fp8Matrix& draft_output() const { return output_draft_.rows ? output_draft_ : weights_.output; }
+    const int32_t* draft_vocab_ids() const { return draft_vocab_ids_; }
+    int draft_vocab_size() const { return output_draft_.rows ? output_draft_.rows : kVocab; }
     const DonorTable& donor_table() const { return donor_table_; }
     const uint16_t* kv_b(int index) const { return kv_b_[index]; }
     bool fp8() const { return fp8_; }
@@ -31,6 +35,10 @@ private:
     Pack pack_;
     Weights weights_;
     DraftWeights draft_weights_;
+    std::string draft_vocab_file_;
+    std::vector<int32_t> draft_ids_host_;
+    Fp8Matrix output_draft_;
+    const int32_t* draft_vocab_ids_ = nullptr;
     DonorTable donor_table_;
     int spec_window_ = 1;
     std::array<const uint16_t*, kMlaLayers> kv_b_{};   // interleaved [head][K then V][rank] for prefill
@@ -39,6 +47,6 @@ private:
     bool fp8_ = false, capture_;
 };
 
-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out);
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std::string& draft_vocab);
 
 }  // namespace basalt::models::bailing_hybrid

@@ -124,7 +124,7 @@ private:
     void mla(const Pass& p, const MlaWeights& w, int index, int rows, int pos);
     void ffn(const Pass& p, const Layer& w, int rows, int skip);
     void experts(const Pass& p, const Layer& w, int rows, int skip);
-    void head(const float* h, int rows, float* logits);
+    void head(const Fp8Matrix& output, const float* h, int rows, float* logits);
     void draft_step();
     void lora(const LoraPair& pair, const float* x, float* y, int in, int out);
     void prompt_pack(const float* input, int rows, int k);

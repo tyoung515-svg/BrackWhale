@@ -63,10 +63,15 @@ void draft_route(const int32_t* ids, const float* weights, const unsigned long l
                  unsigned long long* ptr, int32_t* start, int32_t* groups, int32_t* dst, int32_t* tok,
                  float* repeated, void* stream);
 
-/// Lowest ID attaining each row maximum and its probability under the full softmax.
+/// Copy selected FP8 rows and both scale planes in ID order. Codes are 16-byte aligned, cols a multiple of 16.
+void gather_fp8_rows(const uint8_t* src_codes, const float* src_scales, const uint16_t* src_scales_bf16,
+                     const int32_t* ids, uint8_t* dst_codes, float* dst_scales, uint16_t* dst_scales_bf16,
+                     int n_rows, int cols, void* stream);
+
+/// First column attaining each row maximum, mapped to a token ID, and its probability over the scored columns.
 /// scratch holds 96 floats per row.
 void draft_argmax_prob(const float* logits, int rows, int vocab, int32_t* out_ids, float* out_conf,
-                       void* scratch, void* stream);
+                       void* scratch, void* stream, const int32_t* vocab_map = nullptr);
 
 void copy_f32(const float* src, float* dst, int64_t count, void* stream);
 void slice_add_f32(float* dst, const float* src, int64_t count, void* stream);

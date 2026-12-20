@@ -1,4 +1,5 @@
 #include "models/bailing_hybrid/model.hpp"
+#include "models/bailing_hybrid/kernels/draft_ops.hpp"
 #include "models/bailing_hybrid/session.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -8,10 +9,13 @@
 #include "basalt/log.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <string_view>
 
 namespace basalt::models::bailing_hybrid {
 namespace {
@@ -24,15 +28,73 @@ program::VramReserve reserve(const model::LoadRequest& req) {
     return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, kBailingHybridReserve.mib, 0);
 }
 
+std::string shipped_draft_vocab() {
+    constexpr char file[] = "data/draft-vocab/bailing_hybrid-49k.txt";
+    uint64_t bytes = 0;
+    if (platform::file_size(file, bytes)) return file;
+    const std::string exe = platform::module_path();
+    const std::string beside = exe.substr(0, exe.find_last_of("/\\") + 1) + file;
+    if (platform::file_size(beside, bytes)) return beside;
+    const std::string root = platform::install_root();
+    const std::string installed = root + "/" + file;
+    return !root.empty() && platform::file_size(installed, bytes) ? installed : "";
+}
+
+// Keep file order for ties. The list may use commas as well as whitespace.
+std::string load_draft_vocab(const std::string& option, bool enabled, std::vector<int32_t>& ids) {
+    ids.clear();
+    if (option == "none" || (!enabled && option.empty())) return {};
+    const std::string path = option.empty() ? shipped_draft_vocab() : option;
+    if (path.empty()) return {};
+    std::string err;
+    const auto file = platform::MappedFile::open_ro(path, &err);
+    if (!file) return "--draft-vocab: " + err;
+    const std::string prefix = "--draft-vocab " + path + ": ";
+    std::string_view text(reinterpret_cast<const char*>(file->data()), file->size());
+    std::vector<char> seen(kVocab);
+    constexpr char separators[] = " \t\r\n\v\f,";
+    while (!text.empty()) {
+        const size_t start = text.find_first_not_of(separators);
+        if (start == text.npos) break;
+        text.remove_prefix(start);
+        if (text.front() == '#') {
+            text.remove_prefix(std::min(text.find('\n'), text.size()));
+            continue;
+        }
+        const size_t len = std::min(text.find_first_of(separators), text.size());
+        int32_t id;
+        const auto [end, ec] = std::from_chars(text.data(), text.data() + len, id);
+        if (ec != std::errc{} || end != text.data() + len) return prefix + "invalid token ID";
+        if (id < 0 || id >= kVocab) return prefix + "token out of range: " + std::to_string(id);
+        if (seen[id]) return prefix + "duplicate token: " + std::to_string(id);
+        seen[id] = 1;
+        ids.push_back(id);
+        text.remove_prefix(len);
+    }
+    if (ids.empty() || ids.size() > kVocab || ids.size() % 64)
+        return prefix + "expected a positive multiple of 64 tokens up to " + std::to_string(kVocab);
+    if (!enabled || ids.size() == kVocab) ids.clear();
+    return {};
+}
+
+uint64_t model_weight_bytes(const Pack& pack, bool draft_enabled, int vocab) {
+    uint64_t bytes = pack.weight_bytes() + Model::kMlaSplitBytes;
+    if (!draft_enabled) return bytes;
+    bytes += pack.draft_weight_bytes();
+    if (vocab == kVocab) return bytes;
+    // At attach, only the last plane (BF16 scales) can end between arena boundaries.
+    return ((bytes + 255) & ~uint64_t(255)) + vocab * (kHidden + sizeof(float) + sizeof(int32_t) + sizeof(uint16_t));
+}
+
 // The dry run and load budget the same arenas, including the optional draft workspace.
-void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, model::CardMemory& c) {
+void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
+            model::CardMemory& c) {
     const bool draft_enabled = pack.has_draft && req.spec >= 2;
-    const uint64_t draft_bytes = draft_enabled ? pack.draft_weight_bytes() : 0;
     c.role = "main";
     c.reserve = (uint64_t) reserve(req).mib << 20;
     c.experts = c.experts_full = kRouted;
     c.expert_bytes = kExpertBytes;
-    c.weights = core::cuda_malloc_bytes(kExpertBytes + Model::kMlaSplitBytes + pack.weight_bytes() + draft_bytes) - kExpertBytes;
+    c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, draft_enabled, draft_vocab)) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
     c.workspace = Session::workspace_bytes(context, draft_enabled);
@@ -56,7 +118,9 @@ std::string shortfall(const model::CardMemory& c) {
 
 }  // namespace
 
-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) {
+uint64_t Model::weight_bytes() const { return model_weight_bytes(pack_, draft_on(), draft_vocab_size()); }
+
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std::string& draft_vocab) {
     out.context = ask.context ? ask.context : program::kDefaultContext;
     out.longest = kContext;
     out.kv = ask.kv.empty() ? "fp16" : ask.kv;
@@ -69,11 +133,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) {
     struct Read {
         Pack pack;
         std::string err;
+        int vocab = kVocab;
     };
     const auto& r = ask.reads->get<Read>([&](Read& read) {
         if (!read.pack.open(ask.req.paths.front(), read.err)) return;
+        const bool draft_enabled = read.pack.has_draft && ask.req.spec >= 2;
+        std::vector<int32_t> ids;
+        read.err = load_draft_vocab(draft_vocab, draft_enabled, ids);
+        if (!read.err.empty()) return;
+        if (!ids.empty()) read.vocab = (int) ids.size();
         // Check the directory once for the dry run, without retaining or reading the payload.
-        if (read.pack.has_draft && ask.req.spec >= 2 && read.pack.file.find("draft/donor")) {
+        if (draft_enabled && read.pack.file.find("draft/donor")) {
             DonorTable donor;
             donor.open(read.pack.file, read.err);
         }
@@ -89,7 +159,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) {
     c.total = room.total;
     c.free = room.free;
     c.reclaimed = room.reclaimed;
-    budget(r.pack, ask.req, (int) out.context, Session::kv_mode(out.kv), c);
+    budget(r.pack, ask.req, (int) out.context, Session::kv_mode(out.kv), r.vocab, c);
     out.experts_total = c.experts;
     out.experts_total_bytes = c.expert_bytes;
     out.why = shortfall(c);
@@ -106,6 +176,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     if (!pack_.open(req.paths.front(), err)) return fail(err);
     const bool draft_enabled = pack_.has_draft && req.spec >= 2;
     spec_window_ = draft_enabled ? std::min(req.spec, kDecodeMax) : 1;
+    err = load_draft_vocab(draft_vocab_file_, draft_enabled, draft_ids_host_);
+    if (!err.empty()) return fail(err);
+    output_draft_.rows = (int) draft_ids_host_.size();
     if (draft_enabled && pack_.file.find("draft/donor") && !donor_table_.open(pack_.file, err)) return fail(err);
 
     int dev = 0;
@@ -114,15 +187,15 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         return fail("cannot query device memory");
     model::CardMemory c;
     c.free = free;
-    budget(pack_, req, context_, kv_mode, c);
+    budget(pack_, req, context_, kv_mode, draft_vocab_size(), c);
     program::log_vram_reserve(kLog, reserve(req));
     log::info(kLog, "weight_bytes=%llu expert_bytes=%llu kv_bytes=%llu workspace_bytes=%llu runtime_bytes=%llu "
                     "host_weight_bytes=0 host_embedding_bytes=0 spill_bytes=0",
               (unsigned long long) weight_bytes(), (unsigned long long) kExpertBytes, (unsigned long long) c.kv,
               (unsigned long long) c.workspace, (unsigned long long) c.runtime);
-    log::info(kLog, "draft_weight_bytes=%llu donor_ram_bytes=%llu",
-              (unsigned long long) (draft_enabled ? pack_.draft_weight_bytes() : 0),
-              (unsigned long long) donor_table_.bytes());
+    log::info(kLog, "draft_weight_bytes=%llu donor_ram_bytes=%llu draft_vocab=%d",
+              (unsigned long long) (weight_bytes() - pack_.weight_bytes() - kMlaSplitBytes),
+              (unsigned long long) donor_table_.bytes(), draft_vocab_size());
     if (err = shortfall(c); !err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
     try {
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
@@ -182,6 +255,21 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
             return true;
         };
         if (!convert(weights_.output)) return fail("missing output scales");
+        if (!draft_ids_host_.empty()) {
+            const int n = draft_vocab_size();
+            auto* codes = static_cast<uint8_t*>(arena_->alloc((size_t) n * kHidden));
+            auto* scales = static_cast<float*>(arena_->alloc(n * sizeof(float)));
+            auto* ids = static_cast<int32_t*>(arena_->alloc(n * sizeof(int32_t)));
+            auto* bf16 = static_cast<uint16_t*>(arena_->alloc(n * sizeof(uint16_t)));
+            if (cudaMemcpy(ids, draft_ids_host_.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("cannot upload draft vocabulary");
+            const auto& src = weights_.output;
+            gather_fp8_rows(src.codes, src.row_scales, src.w_scales_bf16, ids, codes, scales, bf16, n, kHidden, nullptr);
+            if (cudaGetLastError() != cudaSuccess) return fail("cannot gather draft head");
+            output_draft_ = {codes, scales, bf16, n, kHidden};
+            draft_vocab_ids_ = ids;
+            std::vector<int32_t>().swap(draft_ids_host_);
+        }
         for (int i = 0; i < kLayers; ++i) {
             const auto& l = weights_.layers[i];
             if (!convert(l.gate) || !convert(l.up) || !convert(l.down)) return fail("missing FFN scales");
