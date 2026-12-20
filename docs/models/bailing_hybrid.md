@@ -13,6 +13,42 @@ Support for [`inclusionAI/Ling-3.0-tiny`](https://huggingface.co/inclusionAI/Lin
 
 ---
 
+## Ling UBTree chain drafter
+
+Build a new pack from the local healed target and an unpacked `inclusionAI/Ling-3.0-tiny-UBTree` checkpoint.
+The converter uses CPU PyTorch, NumPy and safetensors. It checks the target against the Lite pack, ignoring
+only the Lite descriptor and tensor index in its metadata. It copies every healed section, including `meta`,
+byte for byte and adds `dflash2/meta` (version 2) and `dflash2/weights`. Add `--verify-only` to recheck an
+existing output against all three inputs.
+
+```sh
+python3 tools/convert/pack_ling3_ubtree.py \
+  --target Ling-3.0-tiny-healed-NVFP4-FP8.basalt \
+  --lite BrackWhale-Tiny-NVFP4-FP8-DFlash2-24M-Sel.basalt \
+  --checkpoint Ling-3.0-tiny-UBTree --output BrackWhale-Tiny-NVFP4-FP8-UBTree.basalt
+bin/basalt --serve --model BrackWhale-Tiny-NVFP4-FP8-UBTree.basalt \
+  --gpu 0 --kv nvfp4 --max-context 4096 --spec 16 --suffix-draft 0
+```
+
+UBTree uses one slot. `--spec 16` offers up to 15 tokens. `--spec 8` runs an eight-row
+bidirectional block with seven masks. Smaller limits cap the offers within the next supported block size.
+Use `--spec 0` for target-only decoding. Each step scores 64 candidates from the draft head against the
+previous global token ID, starting with the anchor, then follows one greedy chain. The target verifies it.
+
+The converter accepts `--prefix-window full` (the control), `4096` or `2048` and `--default-block 16` or `8`.
+Omitting both preserves the full-prefix, 16-row pack. Pass the same choices to `--verify-only`.
+The engine reads the pack's block default unless given `--spec`. All 15 depth scales remain available.
+
+With a bounded window, the five draft layers use the entire committed prefix until it exceeds that
+length, then only the most recent 4,096 or 2,048 positions. The whole bidirectional block is visible in
+addition to those positions. Rotary positions stay absolute. The target still verifies against its full
+context. Limiting the draft prefix can change how many proposals it accepts.
+
+FP16 draft KV costs 40 KiB per cell. At 131,072 target positions the two bounded rings need 161.25 or
+81.25 MiB including guard cells. Full prefix needs 5 GiB plus the guard. Check admission with
+`--gpu-plan`. Prompt caching is disabled during UBTree drafting. A nonempty target-only checkpoint
+lacks draft KV and requires replay of the prefix. The preview measurements below cover the older packs.
+
 ## Architecture
 
 | Property | Value |
@@ -112,8 +148,12 @@ With `--serve`, set `--max-running` to 2 through 16 for continuous batching.
 The engine reads one prompt at a time and decodes one token per active request
 in a shared window. Each slot has its own recurrent state, convolution history,
 MLA cache and sampling counter. Idle slots can retain a prompt for continuation.
-Multi-slot mode disables speculative and suffix drafting. Leave `--max-running`
-unset or set it to 1 to use DFlash 2 or self-drafting.
+With two or more configured slots, the engine disables neural and suffix drafting
+even when only one request is active. It ignores the pack's draft default and
+explicit `--spec`, reserves no draft weights or draft KV, and keeps the target
+KV pool and prompt cache available. Leave `--max-running` unset or set it to 1
+for UBTree, Lite DFlash 2 or self-drafting. The single-slot plan includes draft
+KV in the workspace alongside the target's separate cache allocation.
 
 ## Credits & License
 

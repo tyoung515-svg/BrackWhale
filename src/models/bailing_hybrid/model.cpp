@@ -86,10 +86,10 @@ struct DraftPlan {
 DraftPlan draft_plan(const Pack& pack, const model::LoadRequest& req) {
     if (req.sessions > 1) return {DraftKind::None, 1};
     if (pack.has_dflash2) {
-        const int width = req.draft && !req.spec ? kDf2Block : std::clamp(req.spec, 1, kDf2Block);
+        const int width = std::clamp(req.spec, 1, pack.df2.block);
         return {width > 1 ? DraftKind::DFlash2 : DraftKind::None, width};
     }
-    if (pack.has_draft && req.spec >= 2) return {DraftKind::Self, std::min(req.spec, kDecodeMax)};
+    if (pack.has_draft && req.spec >= 2) return {DraftKind::Self, std::min(req.spec, kSelfRows)};
     return {DraftKind::None, 1};
 }
 
@@ -121,7 +121,8 @@ core::KvFloorShape pool_shape(int slots, int context, int mode, uint64_t granule
 // The dry run and load budget the same arenas, including the optional draft workspace.
 void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
             model::CardMemory& c) {
-    const auto kind = draft_plan(pack, req).kind;
+    const auto plan = draft_plan(pack, req);
+    const auto kind = plan.kind;
     c.role = "main";
     c.reserve = (uint64_t) reserve(req).mib << 20;
     c.experts = c.experts_full = kRouted;
@@ -135,7 +136,8 @@ void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv
         c.kv_full = shape.plan.bytes(core::kKvFloorFull);
         c.kv = granule ? std::max(shape.plan.conv(context), shape.plan.bytes(req.kv_floor)) : c.kv_full;
     }
-    c.workspace = Session::workspace_bytes(context, kind, pack.dflash2_has_selector ? draft_vocab : 0, req.sessions);
+    c.workspace = Session::workspace_bytes(context, kind, pack.df2.runtime(context, plan.window),
+                                           pack.dflash2_has_selector ? draft_vocab : 0, req.sessions);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
@@ -240,6 +242,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     log::info(kLog, "draft_weight_bytes=%llu donor_ram_bytes=%llu draft_vocab=%d",
               (unsigned long long) (weight_bytes() - pack_.weight_bytes() - kMlaSplitBytes),
               (unsigned long long) donor_table_.bytes(), draft_vocab_size());
+    if (draft_kind_ == DraftKind::DFlash2) {
+        const auto g = df2_geometry();
+        log::info(kLog, "dflash2_version=%d block=%d window=%d ring=%d selector_top_k=%d",
+                  g.version, g.block, g.window, g.capacity(), pack_.dflash2_has_selector ? g.top_k : 0);
+    }
     if (err = shortfall(c); !err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
     try {
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
@@ -357,7 +364,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
     const int mode = Session::kv_mode(req.kv);
     Session* first = nullptr;
     for (int i = 0; i < slots_; ++i) {
-        auto session = std::make_unique<Session>(*this, mode);
+        auto session = std::make_unique<Session>(*this, mode, req.diag_dump);
         if (auto r = session->init(first, i); !r.ok()) return r;
         if (!first) first = session.get();
         sessions.push_back(std::move(session));

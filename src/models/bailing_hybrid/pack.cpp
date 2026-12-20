@@ -43,34 +43,40 @@ bool check_experts(const core::ModelFile& file, std::string& err) {
     return false;
 }
 
-bool check_dflash2(const Json& geo, bool& has_selector, std::string& err) {
-    constexpr std::pair<const char*, int> fields[] = {
-        {"version", 1}, {"layers", kDf2Layers}, {"n_head", kDf2Heads}, {"n_kv", kDf2KvHeads},
-        {"head_dim", kDf2HeadDim}, {"ff", kDf2FF}, {"block_size", kDf2Block},
-        {"window", kDf2Window}, {"ring_cap", kDf2RingCap}};
+bool check_dflash2(const Json& geo, const Df2Geometry& g, bool& has_selector, std::string& err) {
+    const std::pair<const char*, int> fields[] = {
+        {"version", g.version}, {"layers", kDf2Layers}, {"n_head", g.heads}, {"n_kv", g.kv_heads},
+        {"head_dim", kDf2HeadDim}, {"ff", g.ff}, {"block_size", g.block},
+        {"window", g.window}};
     for (const auto& [key, value] : fields) {
         if (!equals(geo.get(key), value)) {
             err = std::string("missing or unsupported dflash2.") + key;
             return false;
         }
     }
+    const auto* mask = geo.get("mask_token_id");
+    const auto* ring = geo.get("ring_cap");
+    if (g.ubtree() ? !equals(mask, g.mask_id) || ring : !equals(ring, g.capacity()) || mask) {
+        err = "invalid dflash2 mask or ring geometry";
+        return false;
+    }
     const auto* rank = geo.get("selector_rank");
     const auto* top_k = geo.get("selector_top_k");
-    has_selector = rank || top_k;
-    if (has_selector && (!equals(rank, kDf2SelRank) || !equals(top_k, kDf2TopK))) {
+    has_selector = g.ubtree() || rank || top_k;
+    if (has_selector && (!equals(rank, kDf2SelRank) || !equals(top_k, g.top_k))) {
         err = "missing or unsupported dflash2.selector_rank or dflash2.selector_top_k";
         return false;
     }
     const auto* theta = geo.get("rope_theta");
     const auto* eps = geo.get("rms_norm_eps");
-    if (!theta || !theta->is_number() || theta->num() != kDf2Theta ||
+    if (!theta || !theta->is_number() || theta->num() != g.theta ||
         !eps || !eps->is_number() || eps->num() != 1e-6) {
         err = "missing or unsupported dflash2.rope_theta or dflash2.rms_norm_eps";
         return false;
     }
     const auto* taps = geo.get("tap_layers");
-    for (int i = 0; i < kDf2Taps; ++i) {
-        if (!taps || !taps->is_array() || taps->items.size() != kDf2Taps || !equals(&taps->items[i], kDf2TapLayers[i])) {
+    for (int i = 0; i < g.taps; ++i) {
+        if (!taps || !taps->is_array() || taps->items.size() != (size_t) g.taps || !equals(&taps->items[i], g.tap_layers[i])) {
             err = "missing or unsupported dflash2.tap_layers";
             return false;
         }
@@ -164,18 +170,44 @@ bool Pack::open(const std::string& path, std::string& err) {
     if (!bind(check, nullptr, err)) return false;
     const auto* draft = meta.get("draft");
     has_draft = draft && file.find("draft/weights");
-    const auto* df2 = meta.get("dflash2");
-    const auto* index = meta.get("dflash2_tensors");
+    // UBTree keeps the target metadata byte-identical, with a separate sidecar index.
+    const auto* extra = file.find("dflash2/meta");
+    if (extra) {
+        if (extra->bytes > 65536 || meta.get("dflash2") || meta.get("dflash2_tensors") || draft) {
+            err = "oversized or conflicting dflash2 metadata";
+            return false;
+        }
+        std::vector<uint8_t> raw;
+        if (!file.read(extra->name, raw, err) ||
+            !core::parse_json(reinterpret_cast<const char*>(raw.data()), raw.size(), sidecar, err)) return false;
+    }
+    df2 = extra ? kUbTree : kLite;
+    df2_default_block = df2.block;
+    const auto& info = extra ? sidecar : meta;
+    const auto* geometry_df2 = info.get("dflash2");
+    const auto* index = info.get("dflash2_tensors");
     const auto* section = file.find("dflash2/weights");
-    has_dflash2 = df2 && index && section;
+    has_dflash2 = geometry_df2 && index && section;
     dflash2_has_selector = false;
-    if (df2 || index || section) {
-        if (!has_dflash2 || !df2->is_object() || !index->is_object()) {
+    if (extra || geometry_df2 || index || section) {
+        if (!has_dflash2 || !geometry_df2->is_object() || !index->is_object()) {
             err = "missing or malformed dflash2 geometry, tensor index or weights section";
             return false;
         }
+        if (df2.ubtree()) {
+            const auto* window = geometry_df2->get("window");
+            if (equals(window, 2048) || equals(window, 4096)) df2.window = (int) window->u64();
+            // The selector always stores the full set of depth scales, even for a shorter default.
+            if (const auto* block = geometry_df2->get("default_block")) {
+                if (!equals(block, 8) && !equals(block, df2.block)) {
+                    err = "unsupported dflash2.default_block";
+                    return false;
+                }
+                df2_default_block = (int) block->u64();
+            }
+        }
         Df2Weights df2_check;
-        if (!check_dflash2(*df2, dflash2_has_selector, err) || !bind_dflash2(df2_check, nullptr, err)) return false;
+        if (!check_dflash2(*geometry_df2, df2, dflash2_has_selector, err) || !bind_dflash2(df2_check, nullptr, err)) return false;
     }
     if (!has_draft) return true;
     if (!equals(draft->get("block_size"), kDraftBlock) || !equals(draft->get("core_start"), kDraftCoreStart) ||
@@ -257,7 +289,9 @@ bool Pack::bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err) {
         return false;
     }
     dflash2_scale_count = 0;
-    TensorIndex tensor{*file.meta().get("dflash2_tensors"), "dflash2/weights", file.find("dflash2/weights")->bytes,
+    const auto& g = df2;
+    const auto& info = g.ubtree() ? sidecar : file.meta();
+    TensorIndex tensor{*info.get("dflash2_tensors"), "dflash2/weights", file.find("dflash2/weights")->bytes,
                        base, err, {}};
     auto f32 = [&](const std::string& name, int cols, int rows = 0) {
         return reinterpret_cast<const float*>(tensor(name, kF32, cols, rows));
@@ -265,10 +299,11 @@ bool Pack::bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err) {
     auto fp8 = [&](const std::string& name, int rows, int k) {
         return tensor.fp8(name, rows, k, dflash2_scale_count);
     };
-    w.fc = fp8("dflash2.fc", kHidden, kDf2TapWidth);
+    w.fc = fp8("dflash2.fc", kHidden, g.tap_width());
     w.hidden_norm = f32("dflash2.hidden_norm", kHidden);
     w.norm = f32("dflash2.norm", kHidden);
-    w.mask_rows = f32("dflash2.mask_rows", kHidden, kDf2Drafts);
+    w.unary_scale = w.correction_scale = nullptr;
+    w.mask_rows = g.ubtree() ? nullptr : f32("dflash2.mask_rows", kHidden, g.drafts());
     for (int i = 0; i < kDf2Layers; ++i) {
         auto& l = w.layers[i];
         const std::string b = "dflash2.blk." + std::to_string(i) + ".";
@@ -276,13 +311,17 @@ bool Pack::bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err) {
         l.ffn_norm = f32(b + "ffn_norm", kHidden);
         l.q_norm = f32(b + "q_norm", kDf2HeadDim);
         l.k_norm = f32(b + "k_norm", kDf2HeadDim);
-        l.q = fp8(b + "attn_q", kDf2QWidth, kHidden);
-        l.k = fp8(b + "attn_k", kDf2KvWidth, kHidden);
-        l.v = fp8(b + "attn_v", kDf2KvWidth, kHidden);
-        l.o = fp8(b + "attn_o", kHidden, kDf2QWidth);
-        l.gate = fp8(b + "ffn_gate", kDf2FF, kHidden);
-        l.up = fp8(b + "ffn_up", kDf2FF, kHidden);
-        l.down = fp8(b + "ffn_down", kHidden, kDf2FF);
+        l.q = fp8(b + "attn_q", g.q_width(), kHidden);
+        l.k = fp8(b + "attn_k", g.kv_width(), kHidden);
+        l.v = fp8(b + "attn_v", g.kv_width(), kHidden);
+        l.o = fp8(b + "attn_o", kHidden, g.q_width());
+        l.gate = fp8(b + "ffn_gate", g.ff, kHidden);
+        l.up = fp8(b + "ffn_up", g.ff, kHidden);
+        l.down = fp8(b + "ffn_down", kHidden, g.ff);
+    }
+    if (g.ubtree()) {
+        w.unary_scale = f32("dflash2.selector.unary_scale", g.drafts());
+        w.correction_scale = f32("dflash2.selector.correction_scale", g.drafts());
     }
     w.has_selector = dflash2_has_selector;
     if (w.has_selector) {

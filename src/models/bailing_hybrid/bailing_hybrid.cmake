@@ -24,3 +24,10 @@ if(BUILD_TESTING)
   target_link_libraries(bailing_hybrid_slots_test PRIVATE model_bailing_hybrid model_file grammar)
   basalt_gpu_test(NAME bailing_hybrid_slots COMMAND bailing_hybrid_slots_test)
 endif()
+
+# Opt-in integration checks take paths to real Ling packs.
+foreach(check IN ITEMS pack ubtree)
+  add_executable(bailing_${check}_test EXCLUDE_FROM_ALL tests/models/bailing_hybrid/${check}_test.cpp)
+  target_include_directories(bailing_${check}_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(bailing_${check}_test PRIVATE model_bailing_hybrid)
+endforeach()

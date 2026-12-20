@@ -12,15 +12,15 @@ namespace {
 namespace bk = basalt::kernels;
 constexpr int kThreads = 256;
 
-__device__ void capture_tap(const float* h, uint16_t* taps, int slot, int row, int col) {
+__device__ void capture_tap(const float* h, uint16_t* taps, int slot, int stride, int row, int col) {
     if (col < kHidden)
-        taps[row * kDf2TapWidth + slot * kHidden + col] = __bfloat16_as_ushort(__float2bfloat16_rn(h[row * kHidden + col]));
+        taps[row * stride + slot * kHidden + col] = __bfloat16_as_ushort(__float2bfloat16_rn(h[row * kHidden + col]));
 }
 
-__global__ void capture_tap_kernel(const float* h, uint16_t* taps, int slot) {
+__global__ void capture_tap_kernel(const float* h, uint16_t* taps, int slot, int stride) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    capture_tap(h, taps, slot, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
+    capture_tap(h, taps, slot, stride, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 __device__ void fill_pos3(const int32_t* pos, int rows, int32_t* out, int row) {
@@ -35,17 +35,17 @@ __global__ void fill_pos3_kernel(const int32_t* pos, int rows, int32_t* out) {
 }
 
 __device__ void init_block(const uint16_t* embedding, const int32_t* anchor, const float* masks, float* x,
-                           int hidden, int row, int col) {
+                           int hidden, int mask_id, int row, int col) {
     if (col >= hidden) return;
-    x[row * hidden + col] = row ? masks[(row - 1) * hidden + col]
-                                : __bfloat162float(__ushort_as_bfloat16(embedding[*anchor * hidden + col]));
+    x[row * hidden + col] = row && masks ? masks[(row - 1) * hidden + col]
+        : __bfloat162float(__ushort_as_bfloat16(embedding[(row ? mask_id : *anchor) * hidden + col]));
 }
 
 __global__ void init_block_kernel(const uint16_t* embedding, const int32_t* anchor, const float* masks, float* x,
-                                  int hidden) {
+                                  int hidden, int mask_id) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    init_block(embedding, anchor, masks, x, hidden, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
+    init_block(embedding, anchor, masks, x, hidden, mask_id, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 __device__ void remap_lp_id(float* lp_rows, const int32_t* vocab_ids, int row, int j) {
@@ -62,10 +62,10 @@ __global__ void remap_lp_ids_kernel(float* lp_rows, const int32_t* vocab_ids) {
 
 }  // namespace
 
-void df2_capture_tap_bf16(const float* h, uint16_t* taps_bf16, int rows, int slot, cudaStream_t s) {
+void df2_capture_tap_bf16(const float* h, uint16_t* taps_bf16, int rows, int slot, int stride, cudaStream_t s) {
     if (rows <= 0) return;
     bk::launch_pdl(capture_tap_kernel, dim3((kHidden + kThreads - 1) / kThreads, rows), dim3(kThreads), 0, s,
-                   h, taps_bf16, slot);
+                   h, taps_bf16, slot, stride);
 }
 
 void df2_fill_pos3(const int32_t* pos_dev, int rows, int32_t* pos3_out, cudaStream_t s) {
@@ -75,10 +75,10 @@ void df2_fill_pos3(const int32_t* pos_dev, int rows, int32_t* pos3_out, cudaStre
 }
 
 void df2_init_block(const uint16_t* embedding, const int32_t* anchor_dev, const float* mask_rows, float* x_out,
-                    int hidden, int block, cudaStream_t s) {
+                    int hidden, int block, int mask_id, cudaStream_t s) {
     if (block <= 0 || hidden <= 0) return;
     bk::launch_pdl(init_block_kernel, dim3((hidden + kThreads - 1) / kThreads, block), dim3(kThreads), 0, s,
-                   embedding, anchor_dev, mask_rows, x_out, hidden);
+                   embedding, anchor_dev, mask_rows, x_out, hidden, mask_id);
 }
 
 void df2_remap_lp_ids(float* lp_rows, int rows, int top, const int32_t* vocab_ids, cudaStream_t s) {

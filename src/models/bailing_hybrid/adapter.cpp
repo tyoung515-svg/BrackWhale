@@ -40,14 +40,12 @@ public:
             o.suffix_draft = 0;
             return model::check_kv(kv_formats(), o.kv, "basalt bailing_hybrid");
         }
-        core::ModelFile file;
+        Pack pack;
         std::string err;
-        const bool loaded = !o.model.empty() && file.open(o.model, err) && file.load_meta(err);
-        const bool has_dflash2 = loaded && file.find("dflash2/weights") && file.meta().get("dflash2");
-        const bool has_self = loaded && file.find("draft/weights") && file.meta().get("draft");
-        const bool present = has_dflash2 || has_self;
-        const int max_spec = has_dflash2 ? kDf2Block : kDecodeMax;
-        if (!o.spec_given) o.spec = present ? max_spec : 0;
+        const bool loaded = !o.model.empty() && pack.open(o.model, err);
+        const bool present = loaded && (pack.has_dflash2 || pack.has_draft);
+        const int max_spec = pack.has_dflash2 ? pack.df2.block : kSelfRows;
+        if (!o.spec_given) o.spec = !present ? 0 : pack.has_dflash2 ? pack.df2_default_block : kSelfRows;
         if (o.spec >= 2 && !present) {
             log::warn("basalt bailing_hybrid", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
@@ -55,6 +53,10 @@ public:
         if (o.spec > max_spec) {
             log::warn("basalt bailing_hybrid", "--spec %d limited to %d", o.spec, max_spec);
             o.spec = max_spec;
+        }
+        if (loaded && pack.df2.ubtree() && o.spec >= 2 && o.prompt_cache) {
+            log::info("basalt bailing_hybrid", "prompt cache disabled for UBTree");
+            o.prompt_cache = 0;
         }
         return model::check_kv(kv_formats(), o.kv, "basalt bailing_hybrid");
     }

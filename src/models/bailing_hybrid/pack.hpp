@@ -75,6 +75,7 @@ struct Df2Weights {
     std::array<Df2Layer, kDf2Layers> layers;
     bool has_selector = false;
     Fp8Matrix sel_h;
+    const float *unary_scale = nullptr, *correction_scale = nullptr;
     const uint16_t *pred = nullptr, *succ = nullptr;
 };
 
@@ -98,6 +99,9 @@ private:
 struct Pack {
     core::ModelFile file;
     model::ModelDesc desc;
+    core::Json sidecar;
+    Df2Geometry df2 = kLite;
+    int df2_default_block = kLite.block;
     uint64_t dense_bytes = 0, scale_count = 0;
     uint64_t dflash2_scale_count = 0;
     bool has_draft = false, has_dflash2 = false, dflash2_has_selector = false;
