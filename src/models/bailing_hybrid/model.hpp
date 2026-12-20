@@ -22,6 +22,7 @@ public:
     DraftKind draft_kind() const { return draft_kind_; }
     int spec_window() const { return spec_window_; }
     const DraftWeights& draft_weights() const { return draft_weights_; }
+    Df2Geometry df2_geometry() const { return pack_.df2.runtime(context_, spec_window_); }
     const Df2Weights& dflash2_weights() const { return dflash2_weights_; }
     const Fp8Matrix& draft_output() const { return output_draft_.rows ? output_draft_ : weights_.output; }
     const int32_t* draft_vocab_ids() const { return draft_vocab_ids_; }

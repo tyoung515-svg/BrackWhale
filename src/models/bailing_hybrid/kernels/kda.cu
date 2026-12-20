@@ -349,7 +349,7 @@ void kda_scan(float* state, const float* q, const float* k, const float* v, cons
 void kda_draft_scan(const float* state, const float* q, const float* k, const float* v, const float* g,
                     const float* beta, float* out, bool masks, void* stream) {
     const dim3 grid(kHeads, kDim / (kWarps * kRowsPerWarp));
-    const auto kernel = masks ? draft_scan_kernel<kDecodeMax> : draft_scan_kernel<1>;
+    const auto kernel = masks ? draft_scan_kernel<kSelfRows> : draft_scan_kernel<1>;
     kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(state, q, k, v, g, beta, out);
 }
 

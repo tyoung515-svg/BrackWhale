@@ -17,13 +17,14 @@ namespace basalt::models::bailing_hybrid {
 
 class Session final : public model::ModelSession {
 public:
-    Session(const Model& m, int kv_mode)
+    Session(const Model& m, int kv_mode, const std::string& dump = {})
         : m_(m), context_((int) m.context()), kv_mode_(kv_mode), draft_on_(m.draft_on()),
-          dflash2_on_(m.draft_kind() == DraftKind::DFlash2), spec_window_(m.spec_window()) {}
+          dflash2_on_(m.draft_kind() == DraftKind::DFlash2), spec_window_(m.spec_window()), g_(m.df2_geometry()),
+          df2_dump_(dflash2_on_ && g_.ubtree() ? dump : "") {}
     ~Session() override;
     model::Result init();
     // selector_vocab is the draft head's row count, or zero without the selector.
-    static size_t workspace_bytes(int context, DraftKind kind, int selector_vocab);
+    static size_t workspace_bytes(int context, DraftKind kind, const Df2Geometry& g, int selector_vocab);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;
@@ -83,7 +84,7 @@ private:
         float *logits, *lp;
         int32_t *pick, *tokens, *position;
 
-        size_t layout(int context, DraftKind kind, core::DeviceArena* arena);
+        size_t layout(int context, DraftKind kind, const Df2Geometry& g, core::DeviceArena* arena);
     } s_{};
 
     struct DraftControl {
@@ -93,16 +94,15 @@ private:
         int32_t hit[kDraftBlock], hint[kDraftBlock];
     };
     struct DraftOutput {
-        int32_t ids[kDraftBlock];
-        float conf[kDraftBlock];
+        int32_t ids[kDecodeMax - 1];
+        float conf[kDecodeMax - 1];
     };
     struct Df2Control {
         int32_t anchor, pos;
-        int32_t pos3[kDf2Block * 3];
+        int32_t pos3[kDecodeMax * 3];
     };
     struct Df2Scratch {
-        static constexpr size_t kPlane = kDf2RingCap * kDf2KvWidth;
-        static constexpr size_t kRingValues = 2 * kDf2Layers * kPlane;
+        size_t ring_values;
         struct Ring {
             uint16_t *k, *v;
         };
@@ -123,7 +123,8 @@ private:
         DraftControl* ctrl;
         DraftOutput* result;
         float* route_weights;
-        size_t layout(core::DeviceArena* arena, Df2Scratch* df2, int selector_vocab);
+        float* logits;  // disjoint from all target rows, including retained scoring windows
+        size_t layout(core::DeviceArena* arena, Df2Scratch* df2, const Df2Geometry& g, int selector_vocab);
     } d_{};
 
     // Layer kernels share the packed activation and expert plan on the session stream.
@@ -159,7 +160,11 @@ private:
     void prompt_project(const Fp8Matrix& w, float* out, int rows);
     void decode_product(kernels::wgemm::Format fmt, int k, std::initializer_list<kernels::wgemm::Matrix> matrices,
                         int rows, kernels::wgemm::Epilogue epi = kernels::wgemm::Epilogue::Store);
-    int graph_logits_offset() const { return kWindow + 1 - (draft_on_ ? kDecodeMax : 1); }
+    int verify_width() const {
+        if (!draft_on_) return 1;
+        return dflash2_on_ && g_.ubtree() ? kDecodeMax : kSelfRows;
+    }
+    int graph_logits_offset() const { return kWindow + 1 - verify_width(); }
     core::HeadRows head_rows() const;
     int cell_format() const { return kv_mode_ == kKvModeNvfp4 ? 5 : kv_mode_ == kKvModeFp8 ? 1 : 3; }
 
@@ -167,6 +172,8 @@ private:
     const int context_, kv_mode_;
     const bool draft_on_, dflash2_on_;
     const int spec_window_;
+    const Df2Geometry g_;
+    std::string df2_dump_;   // first UBTree block only, before capture
     int64_t next_ = 0;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t blas_ = nullptr;

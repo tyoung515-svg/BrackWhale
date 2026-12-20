@@ -12,15 +12,31 @@ inline constexpr int kEos = 156895, kPad = 156892;
 inline constexpr int kHeads = 16, kDim = 128, kInner = kHeads * kDim;
 inline constexpr int kQuery = 256, kRank = 512, kRope = 64, kCache = kRank + kRope;
 inline constexpr int kDraftBlock = 8, kDraftCoreStart = 4, kDraftRank = 64, kDraftDonorK = 16;
-inline constexpr int kDecodeMax = 1 + kDraftBlock;  // clean anchor followed by masked slots
-inline constexpr int kDf2Layers = 5, kDf2Heads = 12, kDf2KvHeads = 4, kDf2HeadDim = 128;
-inline constexpr int kDf2QWidth = kDf2Heads * kDf2HeadDim, kDf2KvWidth = kDf2KvHeads * kDf2HeadDim;
-inline constexpr int kDf2FF = 3072, kDf2Block = 8, kDf2Drafts = kDf2Block - 1;
-inline constexpr int kDf2SelRank = 256, kDf2TopK = 16;
-inline constexpr int kDf2Taps = 4, kDf2TapWidth = kDf2Taps * kHidden;
-inline constexpr int kDf2TapLayers[kDf2Taps] = {3, 9, 15, 23};
-inline constexpr int kDf2Window = 2048, kDf2RingCap = 2080;
-inline constexpr float kDf2Theta = 10000.f;
+inline constexpr int kSelfRows = 1 + kDraftBlock, kDecodeMax = 16;
+inline constexpr int kDf2Layers = 5, kDf2HeadDim = 128, kDf2SelRank = 256;
+
+struct Df2Geometry {
+    int version, heads, kv_heads, ff, block, top_k, window, mask_id;
+    float theta;
+    int taps, tap_layers[5];
+    int q_width() const { return heads * kDf2HeadDim; }
+    int kv_width() const { return kv_heads * kDf2HeadDim; }
+    int tap_width() const { return taps * kHidden; }
+    int drafts() const { return block - 1; }
+    bool ubtree() const { return version == 2; }
+    // A rejected tail and the new bidirectional block must never alias a live prefix cell.
+    int capacity() const { return (window + kDecodeMax + 31) & ~31; }
+    Df2Geometry runtime(int context, int spec) const {
+        auto g = *this;
+        if (ubtree()) {
+            g.window = context;
+            if (spec <= 8) g.block = 8;
+        }
+        return g;
+    }
+};
+inline constexpr Df2Geometry kLite{1, 12, 4, 3072, 8, 16, 2048, -1, 10000.f, 4, {3, 9, 15, 23}};
+inline constexpr Df2Geometry kUbTree{2, 16, 16, 4608, 16, 64, kContext, kPad, 6000000.f, 5, {4, 8, 12, 16, 22}};
 inline constexpr int kDense = 4608, kFF = 512, kExperts = 128, kTop = 8;
 inline constexpr int kGroups = 8, kTopGroups = 4, kRouted = (kLayers - 1) * kExperts;
 inline constexpr float kRouteScale = 2.5f, kTheta = 6000000.f, kEps = 1e-6f;

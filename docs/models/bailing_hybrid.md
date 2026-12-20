@@ -13,6 +13,33 @@ Support for [`inclusionAI/Ling-3.0-tiny`](https://huggingface.co/inclusionAI/Lin
 
 ---
 
+## Ling UBTree chain drafter
+
+Build a new pack from the local healed target and an unpacked `inclusionAI/Ling-3.0-tiny-UBTree` checkpoint.
+The converter uses CPU PyTorch, NumPy and safetensors. It checks the target against the Lite pack, ignoring
+only the Lite descriptor and tensor index in its metadata. It copies every healed section, including `meta`,
+byte for byte and adds `dflash2/meta` (version 2) and `dflash2/weights`. Add `--verify-only` to recheck an
+existing output against all three inputs.
+
+```sh
+python3 tools/convert/pack_ling3_ubtree.py \
+  --target Ling-3.0-tiny-healed-NVFP4-FP8.basalt \
+  --lite BrackWhale-Tiny-NVFP4-FP8-DFlash2-24M-Sel.basalt \
+  --checkpoint Ling-3.0-tiny-UBTree --output BrackWhale-Tiny-NVFP4-FP8-UBTree.basalt
+bin/basalt --serve --model BrackWhale-Tiny-NVFP4-FP8-UBTree.basalt \
+  --gpu 0 --kv nvfp4 --max-context 4096 --spec 16 --suffix-draft 0
+```
+
+UBTree uses one slot. `--spec 16` (the pack default) offers up to 15 tokens. `--spec 8` runs an eight-row
+bidirectional block with seven masks. Smaller limits cap the offers within the next supported block size.
+Use `--spec 0` for target-only decoding. Each step scores 64 candidates from the draft head against the
+previous global token ID, starting with the anchor, then follows one greedy chain. The target verifies it.
+
+The five layers attend to the full committed prefix. FP16 draft KV costs 40 KiB per configured token
+plus a rounded guard, about 160 MiB at 4K or 5 GiB at 128K. Check admission with `--gpu-plan` before
+increasing context. Prompt caching is disabled during UBTree drafting. A nonempty target-only checkpoint
+lacks draft KV and requires replay of the prefix. The preview measurements below cover the older packs.
+
 ## Architecture
 
 | Property | Value |

@@ -84,10 +84,10 @@ struct DraftPlan {
 
 DraftPlan draft_plan(const Pack& pack, const model::LoadRequest& req) {
     if (pack.has_dflash2) {
-        const int width = req.draft && !req.spec ? kDf2Block : std::clamp(req.spec, 1, kDf2Block);
+        const int width = std::clamp(req.spec, 1, pack.df2.block);
         return {width > 1 ? DraftKind::DFlash2 : DraftKind::None, width};
     }
-    if (pack.has_draft && req.spec >= 2) return {DraftKind::Self, std::min(req.spec, kDecodeMax)};
+    if (pack.has_draft && req.spec >= 2) return {DraftKind::Self, std::min(req.spec, kSelfRows)};
     return {DraftKind::None, 1};
 }
 
@@ -117,7 +117,8 @@ void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv
     c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    c.workspace = Session::workspace_bytes(context, kind, pack.dflash2_has_selector ? draft_vocab : 0);
+    c.workspace = Session::workspace_bytes(context, kind, pack.df2.runtime(context, req.spec),
+                                           pack.dflash2_has_selector ? draft_vocab : 0);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
@@ -218,6 +219,11 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     log::info(kLog, "draft_weight_bytes=%llu donor_ram_bytes=%llu draft_vocab=%d",
               (unsigned long long) (weight_bytes() - pack_.weight_bytes() - kMlaSplitBytes),
               (unsigned long long) donor_table_.bytes(), draft_vocab_size());
+    if (draft_kind_ == DraftKind::DFlash2) {
+        const auto g = df2_geometry();
+        log::info(kLog, "dflash2_version=%d block=%d window=%d ring=%d selector_top_k=%d",
+                  g.version, g.block, g.window, g.capacity(), pack_.dflash2_has_selector ? g.top_k : 0);
+    }
     if (err = shortfall(c); !err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
     try {
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
@@ -332,7 +338,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
     } catch (const core::CudaError& e) {
         return fail(e.what());
     }
-    auto session = std::make_unique<Session>(*this, Session::kv_mode(req.kv));
+    auto session = std::make_unique<Session>(*this, Session::kv_mode(req.kv), req.diag_dump);
     if (auto r = session->init(); !r.ok()) return r;
     sessions.push_back(std::move(session));
     return {};
