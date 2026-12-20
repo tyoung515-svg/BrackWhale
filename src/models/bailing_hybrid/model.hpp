@@ -2,6 +2,8 @@
 
 #include "models/bailing_hybrid/pack.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/model/batch_driver.hpp"
 
 #include <utility>
 
@@ -30,6 +32,9 @@ public:
     const uint16_t* kv_b(int index) const { return kv_b_[index]; }
     bool fp8() const { return fp8_; }
     bool capture() const { return capture_; }
+    int slots() const { return slots_; }
+    model::BatchShared& batch() { return batch_; }
+    core::SharedKvPool& pool() { return pool_; }
     int device() const { return arena_->ordinal(); }
 
     model::Result plan(const model::LoadRequest&, core::LoadPlan&, std::vector<std::unique_ptr<model::ModelSession>>&) override;
@@ -49,7 +54,9 @@ private:
     int spec_window_ = 1;
     std::array<const uint16_t*, kMlaLayers> kv_b_{};   // interleaved [head][K then V][rank] for prefill
     std::unique_ptr<core::DeviceArena> arena_;
-    int context_ = 0;
+    int context_ = 0, slots_ = 1;
+    core::SharedKvPool pool_;
+    model::BatchShared batch_;
     bool fp8_ = false, capture_;
 };
 

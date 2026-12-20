@@ -1,5 +1,6 @@
 add_library(model_bailing_hybrid STATIC
   src/models/bailing_hybrid/adapter.cpp
+  src/models/bailing_hybrid/batch.cpp
   src/models/bailing_hybrid/pack.cpp
   src/models/bailing_hybrid/model.cpp
   src/models/bailing_hybrid/session.cpp
@@ -11,3 +12,15 @@ add_library(model_bailing_hybrid STATIC
 target_include_directories(model_bailing_hybrid PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_bailing_hybrid PUBLIC model tokenizer engine_session session_core kernels window_gemm
   fp8_tma prefill_fp4 cublas_library core ${_gpu_runtime_target} warnings)
+
+if(BUILD_TESTING)
+  add_executable(bailing_hybrid_adapter_test tests/models/bailing_hybrid/adapter_test.cpp)
+  target_include_directories(bailing_hybrid_adapter_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(bailing_hybrid_adapter_test PRIVATE model_bailing_hybrid model_file grammar)
+  basalt_cpu_test(NAME bailing_hybrid_adapter COMMAND bailing_hybrid_adapter_test)
+
+  add_executable(bailing_hybrid_slots_test tests/models/bailing_hybrid/slots_test.cpp)
+  target_include_directories(bailing_hybrid_slots_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(bailing_hybrid_slots_test PRIVATE model_bailing_hybrid model_file grammar)
+  basalt_gpu_test(NAME bailing_hybrid_slots COMMAND bailing_hybrid_slots_test)
+endif()

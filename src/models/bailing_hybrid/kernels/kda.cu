@@ -94,6 +94,22 @@ __device__ void front_rows(Front a, int head, int tile) {
     }
 }
 
+__device__ void slot_front(Front a, SlotBatch batch, int row, int head) {
+    const int width = a.heads * a.dim;
+    float* ring = batch.rows[row].rings + batch.layer * 9 * width;
+    a.q = {a.q.x + row * width, a.q.taps, ring, a.q.out + row * width};
+    a.k = {a.k.x + row * width, a.k.taps, ring + 3 * width, a.k.out + row * width};
+    a.v = {a.v.x + row * width, a.v.taps, ring + 6 * width, a.v.out + row * width};
+    a.f += row * width;
+    a.g += row * width;
+    a.b += row * a.heads;
+    a.beta += row * a.heads;
+    a.T = 1;
+    front_rows(a, head, 0);
+}
+
+__global__ void slot_front_kernel(Front a, SlotBatch batch) { slot_front(a, batch, blockIdx.x, blockIdx.y); }
+
 __global__ void front_kernel(Front a) { front_rows(a, blockIdx.y, blockIdx.x); }
 __global__ void draft_front_kernel(Front a) { front_rows<true>(a, blockIdx.y, blockIdx.x); }
 
@@ -253,6 +269,24 @@ __device__ void scan_rows(Scan a, int head, int block, ScanStorage<Tile>& s, con
     }
 }
 
+__device__ void slot_scan(Scan a, SlotBatch batch, int row, int head, int block, ScanStorage<1>& s) {
+    const int in = row * a.heads * a.dk, out = row * a.heads * a.dv;
+    a.state = batch.rows[row].state + batch.layer * a.heads * a.dk * a.dv;
+    a.q += in;
+    a.k += in;
+    a.g += in;
+    a.v += out;
+    a.out += out;
+    a.beta += row * a.heads;
+    a.T = 1;
+    scan_rows(a, head, block, s);
+}
+
+__global__ void slot_scan_kernel(Scan a, SlotBatch batch) {
+    __shared__ ScanStorage<1> s;
+    slot_scan(a, batch, blockIdx.z, blockIdx.x, blockIdx.y, s);
+}
+
 template<int Tile>
 __global__ void scan_kernel(Scan a) {
     __shared__ ScanStorage<Tile> s;
@@ -322,11 +356,12 @@ __global__ void norm_kernel(const float* o, const float* z, const float* w, floa
 void kda_front(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* b_in,
                const float* q_conv, const float* k_conv, const float* v_conv, const float* a_neg, const float* dt_bias,
                float* conv_q, float* conv_k, float* conv_v, float* q_out, float* k_out, float* v_out, float* g_out,
-               float* beta_out, int T, int n_heads, int head_dim, int update_ring, void* stream) {
+               float* beta_out, int T, int n_heads, int head_dim, int update_ring, void* stream, SlotBatch batch) {
     if (T <= 0 || n_heads <= 0 || head_dim <= 0 || head_dim > kDim) return;
     const Front a{{q_in, q_conv, conv_q, q_out}, {k_in, k_conv, conv_k, k_out}, {v_in, v_conv, conv_v, v_out},
                   f_in, b_in, a_neg, dt_bias, g_out, beta_out, T, n_heads, head_dim, update_ring};
-    if (!update_ring) draft_front_kernel<<<dim3(T, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
+    if (batch.rows) slot_front_kernel<<<dim3(T, n_heads), kDim, 0, (cudaStream_t) stream>>>(a, batch);
+    else if (!update_ring) draft_front_kernel<<<dim3(T, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
     else front_kernel<<<dim3(T > 3 ? T - 2 : 1, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
 }
 
@@ -337,12 +372,13 @@ void kda_replay_prefix(const float* snapshot, float* state, const KdaReplay* rep
 }
 
 void kda_scan(float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,
-              float* out, int T, int n_heads, int dk, int dv, void* stream) {
+              float* out, int T, int n_heads, int dk, int dv, void* stream, SlotBatch batch) {
     if (T <= 0 || n_heads <= 0 || dk <= 0 || dk > kDim || dv <= 0) return;
     constexpr int tile = kWarps * kRowsPerWarp;
     const Scan a{state, q, k, v, g, beta, out, T, n_heads, dk, dv};
     const dim3 grid(n_heads, (dv + tile - 1) / tile);
-    if (T == 1) scan_kernel<1><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a);
+    if (batch.rows) slot_scan_kernel<<<dim3(grid.x, grid.y, T), 32 * kWarps, 0, (cudaStream_t) stream>>>(a, batch);
+    else if (T == 1) scan_kernel<1><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a);
     else scan_kernel<8><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a);
 }
 

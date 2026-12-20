@@ -20,7 +20,8 @@ namespace tc = basalt::kernels::fp8_tma;
 namespace mma = basalt::kernels::mma_f16;
 namespace mqa = basalt::kernels::mqa;
 
-constexpr int kRank = mqa::kLatent, kRope = 64, kWidth = kRank + kRope;
+static_assert(kRank == mqa::kLatent);
+constexpr int kWidth = kRank + kRope;
 constexpr unsigned kMask = 0xffffffffu;
 
 struct alignas(16) Nvfp4Row {
@@ -185,6 +186,21 @@ __device__ void prepare(Prepare a, int t, int h, float* latent, float* key) {
     }
 }
 
+// The stages index activations by the flat row t and compute position as
+// origin + t. Rebase only that origin, preserving the row and split indices.
+template<class Args>
+__device__ void select_slot(Args& a, SlotBatch batch, int t) {
+    const auto& slot = batch.rows[t];
+    a.cache = slot.kv[batch.layer];
+    a.scales = slot.scales[batch.layer];
+    a.pos = {nullptr, slot.pos - t, a.pos.capacity};
+}
+
+__global__ void slot_prepare_kernel(Prepare a, SlotBatch batch) {
+    select_slot(a, batch, blockIdx.x);
+    prepare<false>(a, blockIdx.x, blockIdx.y, nullptr, nullptr);
+}
+
 __global__ void prepare_kernel(Prepare a) { prepare<false>(a, blockIdx.x, blockIdx.y, nullptr, nullptr); }
 
 __global__ void prepare_draft_kernel(Prepare a, float* latent, float* key) {
@@ -344,7 +360,7 @@ __global__ void merge_kernel(Partials p, float* out, bool rotated, float* m, flo
 
 // Four QK slices contribute to each score. A single query splits the keys
 // across two sets of warps. Multiple queries share one staged KV tile.
-constexpr int kQTokens = 4, kHeads = 16, kCells = 32, kStride = kWidth + 8, kProbStride = kCells + 8;
+constexpr int kQTokens = 4, kCells = 32, kStride = kWidth + 8, kProbStride = kCells + 8;
 constexpr int kSlices = 4, kSlice = kWidth / kSlices, kThreads = 32 * kQTokens * kSlices;
 constexpr int kQShared = 3, kDecodeWarps = 8, kDecodeThreads = 32 * kDecodeWarps;
 
@@ -683,6 +699,13 @@ __global__ void __launch_bounds__(kDecodeThreads, 2) decode_kernel(Attention a, 
     absorbed<Mode>(a, blockIdx.z, blockIdx.z + 1, blockIdx.y * kHeads, tile, nullptr, p, blockIdx.x);
 }
 
+template<int Mode>
+__global__ void __launch_bounds__(kDecodeThreads, 2) slot_decode_kernel(Attention a, Partials p, SlotBatch batch) {
+    __shared__ TileStorage<1> tile;
+    select_slot(a, batch, blockIdx.z);
+    absorbed<Mode>(a, blockIdx.z, blockIdx.z + 1, blockIdx.y * kHeads, tile, nullptr, p, blockIdx.x);
+}
+
 template<int Mode, int Tokens>
 __global__ void __launch_bounds__(Tokens * kSlices * 32, 1) decode_mq_kernel(Attention a, Partials p, int T) {
     extern __shared__ uint4 storage[];
@@ -702,10 +725,11 @@ __global__ void merge_mq_kernel(Partials p, Attention a, int T, bool rotated, fl
 }
 
 template<int Mode, int Tokens>
-void launch_decode_tiles(Attention a, Partials p, int T, cudaStream_t stream) {
+void launch_decode_tiles(Attention a, Partials p, int T, cudaStream_t stream, SlotBatch batch) {
     const dim3 grid(p.splits, (a.heads + kHeads - 1) / kHeads, (T + Tokens - 1) / Tokens);
     if constexpr (Tokens == 1) {
-        decode_kernel<Mode><<<grid, kDecodeThreads, 0, stream>>>(a, p);
+        if (batch.rows) slot_decode_kernel<Mode><<<grid, kDecodeThreads, 0, stream>>>(a, p, batch);
+        else decode_kernel<Mode><<<grid, kDecodeThreads, 0, stream>>>(a, p);
     } else {
         constexpr size_t bytes = Tokens == kQTokens ? sizeof(QueryStorage) : sizeof(TileStorage<Tokens>);
         static_assert(bytes <= 99 * 1024);
@@ -717,19 +741,22 @@ void launch_decode_tiles(Attention a, Partials p, int T, cudaStream_t stream) {
 }
 
 template<int Tokens>
-void launch_decode_group(Attention a, Partials p, int T, int mode, float* m, float* l, cudaStream_t stream) {
-    if (mode == kKvModeNvfp4) launch_decode_tiles<kKvModeNvfp4, Tokens>(a, p, T, stream);
-    else if (mode == kKvModeFp8) launch_decode_tiles<kKvModeFp8, Tokens>(a, p, T, stream);
-    else launch_decode_tiles<kKvModeFp16, Tokens>(a, p, T, stream);
+void launch_decode_group(Attention a, Partials p, int T, int mode, float* m, float* l, cudaStream_t stream,
+                         SlotBatch batch = {}) {
+    if (mode == kKvModeNvfp4) launch_decode_tiles<kKvModeNvfp4, Tokens>(a, p, T, stream, batch);
+    else if (mode == kKvModeFp8) launch_decode_tiles<kKvModeFp8, Tokens>(a, p, T, stream, batch);
+    else launch_decode_tiles<kKvModeFp16, Tokens>(a, p, T, stream, batch);
     if constexpr (Tokens == 1)
         merge_kernel<<<T * a.heads, kRank / 2, 0, stream>>>(p, a.out, mode == kKvModeNvfp4, m, l);
     else
         merge_mq_kernel<Tokens><<<T * a.heads, kRank / 2, 0, stream>>>(p, a, T, mode == kKvModeNvfp4, m, l);
 }
 
-void launch_decode(Attention a, int T, int mode, float* values, int splits, float* m, float* l, cudaStream_t stream) {
+void launch_decode(Attention a, int T, int mode, float* values, int splits, float* m, float* l, cudaStream_t stream,
+                   SlotBatch batch = {}) {
     const Partials p{values, values + (size_t) T * a.heads * splits * kRank, splits};
-    if (T == 1) launch_decode_group<1>(a, p, T, mode, m, l, stream);
+    // Only consecutive queries of the same conversation may share a KV tile.
+    if (T == 1 || batch.rows) launch_decode_group<1>(a, p, T, mode, m, l, stream, batch);
     else if (T <= kQTokens) launch_decode_group<kQTokens>(a, p, T, mode, m, l, stream);
     else launch_decode_group<5>(a, p, T, mode, m, l, stream);
 }
@@ -853,7 +880,7 @@ __device__ void unpack_row(Unpack u, int t) {
 template<int Mode>
 __global__ void unpack_kernel(Unpack u) { unpack_row<Mode>(u, blockIdx.x); }
 
-constexpr int kBM = 64, kBN = 64, kDim = 128, kQK = kDim + kRope, kFlashThreads = (kBM / 16) * 32;
+constexpr int kBM = 64, kBN = 64, kQK = kDim + kRope, kFlashThreads = (kBM / 16) * 32;
 
 struct Flash {
     const float *q, *qr;
@@ -1046,13 +1073,15 @@ void check_width(int rank, int rope) {
 void mla_prepare_kv_and_rope(const float* q_raw, const float* kv_raw, const float* kv_norm_w, void* kv_cache,
                              float* kv_scales, float* q_nope_out, float* q_rope_out, const int32_t* pos0_dev,
                              int pos0_host, int max_ctx, int T, int n_heads, int kv_rank, int nope_dim, int rope_dim,
-                             float eps, float rope_theta, int kv_mode, void* stream) {
+                             float eps, float rope_theta, int kv_mode, void* stream, SlotBatch batch) {
     check_mode(kv_mode);
     if (T <= 0 || n_heads <= 0) return;
     check_width(kv_rank, rope_dim);
     const Prepare a{q_raw, kv_raw, kv_norm_w, kv_cache, kv_scales, q_nope_out, q_rope_out, {pos0_dev, pos0_host, max_ctx},
                     n_heads, kv_rank, nope_dim, rope_dim, eps, rope_theta, kv_mode};
-    prepare_kernel<<<dim3(T, n_heads + 1), kPrepThreads, 0, (cudaStream_t) stream>>>(a);
+    const dim3 grid(T, n_heads + 1);
+    if (batch.rows) slot_prepare_kernel<<<grid, kPrepThreads, 0, (cudaStream_t) stream>>>(a, batch);
+    else prepare_kernel<<<grid, kPrepThreads, 0, (cudaStream_t) stream>>>(a);
 }
 
 void mla_prepare_draft_qkv(const float* q_raw, const float* kv_raw, const float* kv_norm_w, float* q_nope_out,
@@ -1093,13 +1122,14 @@ std::size_t mla_decode_workspace_bytes(int max_T, int n_heads, int kv_rank, int 
 
 void mla_decode_attend(const float* q_abs, const float* q_rope, const void* kv_cache, const float* kv_scales,
                        const int32_t* pos0_dev, int pos0_host, int max_ctx, int T, int n_heads, int kv_rank,
-                       int rope_dim, float scale, int kv_mode, void* work, int max_splits, float* o_lat, void* stream) {
+                       int rope_dim, float scale, int kv_mode, void* work, int max_splits, float* o_lat, void* stream,
+                       SlotBatch batch) {
     check_mode(kv_mode);
     if (T <= 0 || n_heads <= 0) return;
     check_width(kv_rank, rope_dim);
     if (!work || max_splits <= 0) throw std::invalid_argument("MLA decode requires split workspace");
     const Attention a{q_abs, q_rope, kv_cache, kv_scales, {pos0_dev, pos0_host, max_ctx}, n_heads, scale, o_lat};
-    launch_decode(a, T, kv_mode, static_cast<float*>(work), max_splits, nullptr, nullptr, (cudaStream_t) stream);
+    launch_decode(a, T, kv_mode, static_cast<float*>(work), max_splits, nullptr, nullptr, (cudaStream_t) stream, batch);
 }
 
 std::size_t mla_draft_workspace_bytes(int B, int n_heads, int kv_rank, int max_splits) {

@@ -50,7 +50,7 @@ constexpr int kWork = std::max({kKdaWork, kMlaWork, 2 * kDense, 2 * kTop * kHidd
 // In addition to the projected inputs, masked MLA keeps absorbed queries, normalized
 // latents, rotated keys and interleaved and split KV.
 constexpr int kDraftMlaWork = kMlaInputs + kHeads * kRank + kCache + 4 * kInner;
-static_assert(kDecodeMax <= wg::kRows && kDecodeMax * kTop <= bk::kPlanMaxPairs);
+static_assert(kDecodeMax <= kMaxSlots && kMaxSlots <= wg::kRows && kMaxSlots * kTop <= bk::kPlanMaxPairs);
 static_assert(kDf2Block <= kDecodeMax && kDf2Drafts <= kDraftBlock && kDf2FF <= kDense);
 static_assert(kDf2TopK <= bk::kLogprobMaxTop && kDf2SelRank % 32 == 0 && kDf2SelRank <= 1024);
 // Rejected rows and the next anchor block cannot overwrite any live prefix cell.
@@ -258,8 +258,9 @@ struct ScopedProf {
 
 }  // namespace
 
-size_t Session::Scratch::layout(int context, DraftKind kind, core::DeviceArena* arena) {
-    const int rows = std::max(kDecodeMax, std::min(context, kChunk)), pairs = rows * kTop;
+size_t Session::Scratch::layout(int context, DraftKind kind, int slots_count, core::DeviceArena* arena) {
+    const int width = std::max(kDecodeMax, slots_count);
+    const int rows = std::max(width, std::min(context, kChunk)), pairs = rows * kTop;
     ArenaLayout take{arena};
     take(h, rows * kHidden);
     take(xn, rows * kHidden);
@@ -280,27 +281,32 @@ size_t Session::Scratch::layout(int context, DraftKind kind, core::DeviceArena* 
     take(ws.tickets, ws.tickets_n);
     take(scales, rows);
     const size_t draft_attn = kind == DraftKind::Self ? mla_draft_workspace_bytes(kDraftBlock, kHeads, kRank, kSplits) : 0;
-    take(attention, std::max(mla_decode_workspace_bytes(kDecodeMax, kHeads, kRank, kSplits), draft_attn));
+    take(attention, std::max(mla_decode_workspace_bytes(width, kHeads, kRank, kSplits), draft_attn));
     take(router, rows * kExperts);
     take(weights, pairs);
     take(ids, pairs);
     take(tok, pairs);
     take(dst, pairs);
     take(exp, pairs);
-    take(bounds, std::max(kExperts + 1, kDecodeMax * kTop + 2));
+    take(bounds, std::max(kExperts + 1, width * kTop + 2));
     take(tile, kExperts + 1);
     take(block, kExperts + 1);
     take(block_gate, kExperts + 1);
     take(groups, 1);
-    take(ptr, kDecodeMax * kTop);
-    take(xh, kDecodeMax * kHidden);
+    take(ptr, width * kTop);
+    take(xh, width * kHidden);
     take(intermediate, pairs * kFF);
     take(a4x, fp4::token_bytes(rows, kHidden));
     take(a4h, fp4::a4_bytes(pairs, kFF, kExperts));
     take(gsx, rows);
     take(gsh, fp4::scale_count(pairs, kExperts));
     static_assert(kDraftBlock <= kWindow + 1 - kDecodeMax);   // draft logits fit before the captured verify rows
-    take(logits, (kWindow + 1) * kVocab);
+    // Keep each session's last logits live for resampling and logprobs.
+    take(logits, slots_count * (kWindow + 1) * kVocab);
+    if (slots_count > 1) {
+        take(batch, 1);
+        take(batch_logits, slots_count * kVocab);
+    }
     take(lp, bk::row_logprobs_scratch_floats(kWindow, kVocab) + kWindow * bk::kLogprobStride);
     take(pick, kWindow);
     take(tokens, kChunk);
@@ -354,15 +360,15 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2, 
     return take.bytes;
 }
 
-size_t Session::workspace_bytes(int context, DraftKind kind, int selector_vocab) {
-    const size_t bytes = core::cuda_malloc_bytes(Scratch{}.layout(context, kind, nullptr));
+size_t Session::workspace_bytes(int context, DraftKind kind, int selector_vocab, int slots) {
+    const size_t bytes = core::cuda_malloc_bytes(Scratch{}.layout(context, kind, slots, nullptr));
     if (kind == DraftKind::None) return bytes;
     Df2Scratch df2{};
     const size_t draft = DraftScratch{}.layout(nullptr, kind == DraftKind::DFlash2 ? &df2 : nullptr, selector_vocab);
     return bytes + core::cuda_malloc_bytes(draft);
 }
 
-model::Result Session::init() {
+model::Result Session::init(const Session* first, int slot) {
     layout_ = bk::native_expert_layout(kNvfp4, kNvfp4, kHidden, kFF);
     if (layout_.bytes != kBlob || !moe::tile_layout_ok(layout_) || !fp4::tma_fits(kHidden, kFF))
         return fail("unsupported NVFP4 expert layout");
@@ -378,24 +384,55 @@ model::Result Session::init() {
     if (cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas_, stream_) != CUBLAS_STATUS_SUCCESS)
         return fail("cannot initialize cuBLAS for prefill");
     try {
-        const size_t cells = (size_t) kMlaLayers * context_;
-        cache_ = std::make_unique<core::DeviceArena>(recurrent_bytes() + cells_bytes(context_), m_.device());
-        state_ = static_cast<float*>(cache_->alloc(recurrent_bytes()));
-        rings_ = state_ + kKdaLayers * kState;
-        kv_ = static_cast<uint8_t*>(cache_->alloc(cells * row_bytes(kv_mode_)));
-        if (kv_mode_ == kKvModeFp8) kv_scales_ = static_cast<float*>(cache_->alloc(cells * sizeof(float), alignof(float)));
-        const size_t bytes = core::cuda_malloc_bytes(s_.layout(context_, m_.draft_kind(), nullptr));
+        const size_t row = row_bytes(kv_mode_);
+        if (m_.slots() == 1) {
+            const size_t cells = (size_t) kMlaLayers * context_;
+            cache_ = std::make_unique<core::DeviceArena>(recurrent_bytes() + cells_bytes(context_), m_.device());
+            slot_.state = static_cast<float*>(cache_->alloc(recurrent_bytes()));
+            auto* kv = static_cast<uint8_t*>(cache_->alloc(cells * row));
+            float* scales = kv_mode_ == kKvModeFp8
+                ? static_cast<float*>(cache_->alloc(cells * sizeof(float), alignof(float))) : nullptr;
+            for (int i = 0; i < kMlaLayers; ++i) {
+                slot_.kv[i] = kv + i * context_ * row;
+                if (scales) slot_.scales[i] = scales + i * context_;
+            }
+        } else {
+            std::string err;
+            slot_.state = static_cast<float*>(pooled_.add_fixed(recurrent_bytes(), err));
+            if (!slot_.state) return fail(err);
+            for (int i = 0; i < kMlaLayers; ++i) {
+                slot_.kv[i] = static_cast<uint8_t*>(pooled_.add(row, context_, err));
+                if (!slot_.kv[i]) return fail(err);
+                if (kv_mode_ == kKvModeFp8) {
+                    slot_.scales[i] = static_cast<float*>(pooled_.add(sizeof(float), context_, err));
+                    if (!slot_.scales[i]) return fail(err);
+                }
+            }
+            if (cudaMallocHost(&slot_stage_, sizeof(BatchInput)) != cudaSuccess)
+                return fail("cannot allocate slot staging buffer");
+            *slot_stage_ = {};
+        }
+        slot_.rings = slot_.state + kKdaLayers * kState;
         if (draft_on_) {
             auto* df2 = dflash2_on_ ? &df2_ : nullptr;
             const int selector_vocab = m_.dflash2_weights().has_selector ? m_.draft_vocab_size() : 0;
             const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr, df2, selector_vocab));
             draft_arena_ = std::make_unique<core::DeviceArena>(draft_bytes, m_.device());
             d_.layout(draft_arena_.get(), df2, selector_vocab);
-            if (cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
+            if (cudaMemsetAsync(slot_.state, 0, recurrent_bytes(), stream_) != cudaSuccess)
                 return fail("cannot initialize the draft anchor state");
         }
-        work_ = std::make_unique<core::DeviceArena>(bytes, m_.device());
-        s_.layout(context_, m_.draft_kind(), work_.get());
+        // Prompt calls and decode windows are exclusive. All leaders see the
+        // same scratch addresses, including the batch graph's inputs and head.
+        if (first) {
+            work_ = first->work_;
+            s_ = first->s_;
+            s_.logits += slot * (kWindow + 1) * kVocab;
+        } else {
+            const size_t bytes = core::cuda_malloc_bytes(s_.layout(context_, m_.draft_kind(), m_.slots(), nullptr));
+            work_ = std::make_shared<core::DeviceArena>(bytes, m_.device());
+            s_.layout(context_, m_.draft_kind(), m_.slots(), work_.get());
+        }
         if (dflash2_on_) {
             static_assert(kDf2KvWidth <= kHidden && kHidden <= kWork);
             df2_.ctx = s_.xn;
@@ -408,7 +445,7 @@ model::Result Session::init() {
                 cudaMemsetAsync(df2_.dummy_picks, 0, kDf2Drafts * sizeof(int32_t), stream_) != cudaSuccess)
                 return fail("cannot initialize dflash2 selector picks");
         }
-        if (s_.ws.tickets_n && cudaMemsetAsync(s_.ws.tickets, 0, s_.ws.tickets_n * sizeof(int32_t), stream_) != cudaSuccess)
+        if (!first && s_.ws.tickets_n && cudaMemsetAsync(s_.ws.tickets, 0, s_.ws.tickets_n * sizeof(int32_t), stream_) != cudaSuccess)
             return fail("cannot clear split-K tickets");
     } catch (const core::CudaError& e) {
         return fail(e.what());
@@ -430,6 +467,7 @@ Session::~Session() {
     if (blas_) cublasDestroy(blas_);
     for (auto* p : draw_buffers_) cudaFree(p);
     if (stage_) cudaFreeHost(stage_);
+    if (slot_stage_) cudaFreeHost(slot_stage_);
     if (draft_ctrl_host_) cudaFreeHost(draft_ctrl_host_);
     if (df2_ctrl_host_) cudaFreeHost(df2_ctrl_host_);
     if (draft_output_host_) cudaFreeHost(draft_output_host_);
@@ -464,7 +502,7 @@ void Session::kda(const Pass& p, const KdaWeights& w, int index, int rows) {
     float *q = p.work, *k = q + n, *v = k + n, *f = v + n, *z = f + n;
     float *qt = z + n, *kt = qt + n, *vt = kt + n, *decay = vt + n;
     float *scan = decay + n, *norm = scan + n, *b = norm + n, *beta = b + rows * kHeads;
-    float* conv = rings_ + index * 3 * kRing;
+    float* conv = slot_.rings + index * 3 * kRing;
     {
         ScopedProf _p(kProfKdaProj, prompt, stream_);
         if (prompt) {
@@ -500,14 +538,14 @@ void Session::kda(const Pass& p, const KdaWeights& w, int index, int rows) {
         ScopedProf _p(kProfKdaFront, prompt, stream_);
         kda_front(q, k, v, f, b, w.q_conv, w.k_conv, w.v_conv, w.a_neg, w.dt_bias,
                   conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta,
-                  rows, kHeads, kDim, !p.drafting, stream_);
+                  rows, kHeads, kDim, !p.drafting, stream_, {p.slots, index});
     }
     {
         ScopedProf _p(kProfKdaScan, prompt, stream_);
-        float* state = state_ + index * kState;
+        float* state = slot_.state + index * kState;
         // The anchor and masks form one causal sequence within this layer.
         if (p.drafting) kda_draft_scan(state, qt, kt, vt, decay, beta, scan, p.lora != nullptr, stream_);
-        else kda_scan(state, qt, kt, vt, decay, beta, scan, rows, kHeads, kDim, kDim, stream_);
+        else kda_scan(state, qt, kt, vt, decay, beta, scan, rows, kHeads, kDim, kDim, stream_, {p.slots, index});
     }
     if (draft_on_ && !p.drafting && !prompt && rows > 1) {
         auto& r = d_.kda_replay[index];
@@ -536,9 +574,8 @@ void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int p
     const bool prompt = p.prompt;
     const int clean = p.lora ? 1 : rows;
     const float scale = 1.f / std::sqrt(float(kDim + kRope));
-    const size_t start = (size_t) index * context_;
-    uint8_t* cache = kv_ + start * row_bytes(kv_mode_);
-    float* scales = kv_scales_ ? kv_scales_ + start : nullptr;
+    uint8_t* cache = slot_.kv[index];
+    float* scales = slot_.scales[index];
     float *qa = p.work, *q = qa + rows * kQuery;
     float *kv = q + rows * kQWidth, *gate = kv + rows * kCache, *nope = gate + rows * kHeads;
     float *rope = nope + rows * kInner, *scratch = rope + rows * kHeads * kRope;
@@ -566,7 +603,7 @@ void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int p
     {
         ScopedProf _p(kProfMlaPrep, prompt, stream_);
         mla_prepare_kv_and_rope(q, kv, w.kv_norm, cache, scales, nope, rope, p.position,
-                                pos, context_, clean, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_);
+                                pos, context_, clean, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_, {p.slots, index});
     }
     // Prefill keeps the query live for every chunk. Decode can reuse its space after absorption.
     float* value = prompt ? scratch : nope;
@@ -618,7 +655,7 @@ void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int p
         {
             ScopedProf _p(kProfMlaAttend, false, stream_);
             mla_decode_attend(abs, rope, cache, scales, p.position, 0, context_, clean, kHeads, kRank, kRope,
-                              scale, kv_mode_, s_.attention, kSplits, latent, stream_);
+                              scale, kv_mode_, s_.attention, kSplits, latent, stream_, {p.slots, index});
         }
         {
             ScopedProf _p(kProfMlaProjV, false, stream_);
@@ -832,15 +869,15 @@ void Session::head(const Fp8Matrix& output, const float* h, int rows, float* log
     decode_product(wg::Format::F8, kHidden, {fp8_matrix(output, logits)}, rows);
 }
 
-void Session::forward(int rows, int pos, bool prompt, bool want_head) {
+void Session::forward(int rows, int pos, bool prompt, bool want_head, bool batch) {
     const bk::PdlScope pdl(!prompt, /*first_plain=*/true);
     g_prof.active = g_prof.enabled && (prompt || !m_.capture());
-    if (draft_on_ && !prompt && rows > 1) copy_device(d_.state_snap, state_, recurrent_bytes(), stream_);
+    if (draft_on_ && !prompt && rows > 1) copy_device(d_.state_snap, slot_.state, recurrent_bytes(), stream_);
     {
         ScopedProf _p(kProfEmbed, prompt, stream_);
         bk::iq_embed_rows(kBf16, m_.weights().embedding, kHidden * sizeof(uint16_t), s_.tokens, rows, kHidden, s_.h, stream_);
     }
-    layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false},
+    layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false, nullptr, batch ? s_.batch->rows : nullptr},
            0, kLayers, rows, pos);
     if (dflash2_on_) {
         if (prompt) df2_commit_prompt(rows, pos);
@@ -849,7 +886,7 @@ void Session::forward(int rows, int pos, bool prompt, bool want_head) {
     if (want_head) {
         ScopedProf _p(kProfLmHead, prompt, stream_);
         // A width has one captured head. Tail-only draws select its last row outside the graph.
-        head(m_.weights().output, s_.h, rows, s_.logits + graph_logits_offset() * kVocab);
+        head(m_.weights().output, s_.h, rows, batch ? s_.batch_logits : s_.logits + graph_logits_offset() * kVocab);
     }
     if (g_prof.active) {
         if (prompt) g_prof.report_and_reset(pos, rows);
@@ -865,11 +902,12 @@ model::Result Session::begin(const int32_t* tokens, int n, int64_t pos) {
     if (pos < 0 || pos > context_ - n) return {model::Status::Refused, "bailing_hybrid: window outside the context"};
     for (int i = 0; i < n; ++i)
         if (tokens[i] < 0 || tokens[i] >= kVocab) return fail("token outside the vocabulary");
+    if (auto result = kv_back(pos + n); !result.ok()) return result;
     if (pos && pos != next_) {
         if (!window_valid_ || pos < window_pos_ || pos > next_) return fail("position does not match the recurrent state");
         if (auto result = settle((int) pos - window_pos_); !result.ok()) return result;
     }
-    if (!pos && cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
+    if (!pos && cudaMemsetAsync(slot_.state, 0, recurrent_bytes(), stream_) != cudaSuccess)
         return fail("cannot reset KDA state and convolution rings");
     if (dflash2_on_ && !pos) {
         if (auto r = df2_reset(0); !r.ok()) return r;
@@ -942,7 +980,7 @@ core::HeadRows Session::head_rows() const {
     return {s_.logits + head_offset_ * kVocab, stream_, history, history_len_};
 }
 
-model::Result Session::decode_window(const model::DecodeRequest& r) {
+model::Result Session::prepare_decode(const model::DecodeRequest& r) {
     if (r.history_len < 0) return fail("negative sampling history length");
     if (auto result = begin(r.tokens, r.n_tokens, r.pos); !result.ok()) return result;
     cold_ = false;
@@ -964,6 +1002,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         bk::sampler_list_len(sampling_.top_k, kVocab) > bk::kSamplerNarrowMax && !bk::sampler_wide_reserve(kVocab, stream_))
         return fail("cannot allocate the wide sampler");
 
+    return {};
+}
+
+model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (auto result = prepare_decode(r); !result.ok()) return result;
     // Graphs write at a fixed offset with room for the widest step. For a longer
     // scoring group, copy earlier slices immediately before the final step's rows.
     const int width = draft_on_ ? kDecodeMax : 1;
@@ -1028,10 +1071,10 @@ model::Result Session::settle(int keep) {
     if (keep < window_T_) {
         if (!window_valid_) return fail("no recurrent snapshot for this window");
         if (keep == 0) {
-            if (cudaMemcpyAsync(state_, d_.state_snap, recurrent_bytes(), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+            if (cudaMemcpyAsync(slot_.state, d_.state_snap, recurrent_bytes(), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
                 return fail("cannot restore KDA snapshot");
         } else {
-            kda_replay_prefix(d_.state_snap, state_, d_.kda_replay, window_T_, keep, stream_);
+            kda_replay_prefix(d_.state_snap, slot_.state, d_.kda_replay, window_T_, keep, stream_);
             if (cudaGetLastError() != cudaSuccess) return fail("cannot replay kept KDA rows");
         }
     }
@@ -1042,8 +1085,14 @@ model::Result Session::settle(int keep) {
 }
 
 model::Result Session::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
-    if (n != 1 || !sessions || sessions[0] != this || !kept) return fail("expected one window for this session");
-    return settle(kept[0]);
+    if (!sessions || !kept || n < 1 || n > m_.slots() || sessions[0] != this) return fail("invalid kept sessions");
+    if (n == 1) return settle(kept[0]);
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || &s->m_ != &m_) return fail("window belongs to another model");
+        if (auto r = s->settle(kept[i]); !r.ok()) return r;
+    }
+    return {};
 }
 
 void Session::commit_history(int len) {
@@ -1267,9 +1316,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& state) {
     if (pos < 0 || pos > context_ || (save && pos != next_)) return fail("invalid recurrent checkpoint position");
+    if (auto r = kv_back(pos); !r.ok()) return r;
     state = {};
     state.stream = stream_;
-    state.regions.push_back({state_, recurrent_bytes()});
+    state.regions.push_back({slot_.state, recurrent_bytes()});
     return {};
 }
 
@@ -1306,9 +1356,8 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
         k.page_size = k.heads = 1;
         k.head_dim = kCache;
         k.cells = positions;
-        const size_t off = (size_t) i * context_;
-        if (!save(k.k, kv_ + off * row, positions * row) ||
-            (kv_scales_ && !save(k.k_scale, kv_scales_ + off, positions * sizeof(float))))
+        if (!save(k.k, slot_.kv[i], positions * row) ||
+            (slot_.scales[i] && !save(k.k_scale, slot_.scales[i], positions * sizeof(float))))
             return fail("cannot save MLA cache");
     }
     return {};
@@ -1317,11 +1366,12 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > context_ || kv.size() != kMlaLayers) return fail("invalid MLA cache extent");
     const size_t row = row_bytes(kv_mode_);
-    const size_t scales = kv_scales_ ? positions * sizeof(float) : 0;
+    const size_t scales = kv_mode_ == kKvModeFp8 ? positions * sizeof(float) : 0;
     for (const auto& k : kv)
         if (k.format != cell_format() || k.page_size != 1 || k.heads != 1 || k.head_dim != kCache ||
             k.cells != positions || k.k.size() < positions * row || k.k_scale.size() < scales)
             return fail("incompatible MLA cache");
+    if (auto r = kv_back(positions); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return fail("session stream failed before restore");
     auto restore = [](const core::ConversationBuffer& b, void* dst, size_t bytes) {
         return b.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
@@ -1329,9 +1379,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         });
     };
     for (int i = 0; i < kMlaLayers; ++i) {
-        const size_t off = (size_t) i * context_;
-        if (!restore(kv[i].k, kv_ + off * row, positions * row) ||
-            (kv_scales_ && !restore(kv[i].k_scale, kv_scales_ + off, scales)))
+        if (!restore(kv[i].k, slot_.kv[i], positions * row) ||
+            (slot_.scales[i] && !restore(kv[i].k_scale, slot_.scales[i], scales)))
             return fail("cannot restore MLA cache");
     }
     return {};

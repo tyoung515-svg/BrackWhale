@@ -20,8 +20,8 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    int max_slots() const override { return 1; }
-    bool pooled_slots(const program::CommonOptions&) const override { return false; }
+    int max_slots() const override { return kMaxSlots; }
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.max_running > 1; }
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"nvfp4"}}; }
 
@@ -35,6 +35,11 @@ public:
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.batch > 1) {
+            o.spec = 0;
+            o.suffix_draft = 0;
+            return model::check_kv(kv_formats(), o.kv, "basalt bailing_hybrid");
+        }
         core::ModelFile file;
         std::string err;
         const bool loaded = !o.model.empty() && file.open(o.model, err) && file.load_meta(err);

@@ -106,6 +106,15 @@ bin/basalt --serve \
 
 ---
 
+## Serving several requests
+
+With `--serve`, set `--max-running` to 2 through 16 for continuous batching.
+The engine reads one prompt at a time and decodes one token per active request
+in a shared window. Each slot has its own recurrent state, convolution history,
+MLA cache and sampling counter. Idle slots can retain a prompt for continuation.
+Multi-slot mode disables speculative and suffix drafting. Leave `--max-running`
+unset or set it to 1 to use DFlash 2 or self-drafting.
+
 ## Credits & License
 
 - **Upstream Engine:** Built on [Basalt](https://github.com/jesdga95/basalt) by **Jesús Gulfo (`jesdga95`)** and contributors, including the `.basalt` v2 container, `wgemm`, `gqa_window_attn_segs`, `row_logprobs`, and `candidate_path` kernels (MIT License — see [LICENSE](../../LICENSE) and [THIRD_PARTY_LICENSES](../../THIRD_PARTY_LICENSES)).

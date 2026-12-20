@@ -15,15 +15,15 @@
 
 namespace basalt::models::bailing_hybrid {
 
-class Session final : public model::ModelSession {
+class Session final : public model::BatchSession {
 public:
-    Session(const Model& m, int kv_mode)
+    Session(Model& m, int kv_mode)
         : m_(m), context_((int) m.context()), kv_mode_(kv_mode), draft_on_(m.draft_on()),
           dflash2_on_(m.draft_kind() == DraftKind::DFlash2), spec_window_(m.spec_window()) {}
     ~Session() override;
-    model::Result init();
+    model::Result init(const Session* first, int slot);
     // selector_vocab is the draft head's row count, or zero without the selector.
-    static size_t workspace_bytes(int context, DraftKind kind, int selector_vocab);
+    static size_t workspace_bytes(int context, DraftKind kind, int selector_vocab, int slots);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;
@@ -38,6 +38,11 @@ public:
         return kMlaLayers * (row_bytes(mode) + (mode == kKvModeFp8 ? sizeof(float) : 0));
     }
 
+    int batch_rows() const override { return m_.slots() > 1 ? m_.slots() : 0; }
+    bool slot_logit_bias() const override { return true; }
+    model::Result kv_back(int64_t positions) override;
+    void kv_trim(int64_t positions) override;
+    std::string kv_pool_line() const override;
     model::Result decode_window(const model::DecodeRequest&) override;
     model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
@@ -62,10 +67,31 @@ public:
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     std::vector<CardExperts> experts_by_card() const override { return {{m_.device(), kRouted, kExpertBytes}}; }
-    std::vector<CardKv> kv_by_card() const override { return {{m_.device(), cache_->capacity()}}; }
+    std::vector<CardKv> kv_by_card() const override { return {{m_.device(), cache_ ? cache_->capacity() : pooled_.backing()}}; }
 
 private:
+    const char* batch_name() const override { return kArch; }
+    int64_t batch_context() const override { return context_; }
+    model::BatchShared& batch_shared() override { return m_.batch(); }
+    cudaStream_t batch_stream() const override { return stream_; }
+    bool batch_captured() const override { return m_.capture(); }
+    bool batch_key_per_seg() const override { return false; }
+    bool batch_key_sessions() const override { return false; }
+    bool batch_reserve(const model::DecodeRequest&, std::string&) override;
+    bool batch_stage(const model::BatchView&, model::GraphLru<core::CapturedGraph>::Key&, std::string&) override;
+    bool batch_forward(const model::BatchView&, std::string&) override;
+    void batch_take(const model::BatchView&, int) override;
+    const int32_t* batch_draw(const model::BatchView&, int, std::string&) override;
+    bool batch_draw_together(const model::BatchView&) override;
+    bool batch_draw_all(const model::BatchView&, const int32_t**, std::string&) override;
+    bool batch_logits(const model::BatchView&, int, std::string&);
+    model::Result prepare_decode(const model::DecodeRequest&);
+
     static constexpr int kChunk = 2048, kKvChunk = 1024, kWindow = 16, kSplits = 96;
+    struct BatchInput {
+        SlotRow rows[kMaxSlots];
+        uint64_t seeds[kMaxSlots], counters[kMaxSlots];
+    };
     struct Scratch {
         float *h, *xn, *out, *work;
         uint8_t* act;
@@ -80,10 +106,11 @@ private:
         uint16_t *xh, *intermediate;
         uint8_t *a4x, *a4h;
         float *gsx, *gsh;
-        float *logits, *lp;
+        float *logits, *lp, *batch_logits;
+        BatchInput* batch;
         int32_t *pick, *tokens, *position;
 
-        size_t layout(int context, DraftKind kind, core::DeviceArena* arena);
+        size_t layout(int context, DraftKind kind, int slots_count, core::DeviceArena* arena);
     } s_{};
 
     struct DraftControl {
@@ -133,6 +160,7 @@ private:
         const int32_t* position;
         bool prompt, drafting;
         const DraftLayer* lora = nullptr;
+        const SlotRow* slots = nullptr;
     };
     struct Step {
         bool warm = false;
@@ -140,7 +168,7 @@ private:
     };
     model::Result begin(const int32_t* tokens, int n, int64_t pos);
     model::Result launch(Step& step, const std::function<void()>& body);
-    void forward(int rows, int pos, bool prompt, bool head);
+    void forward(int rows, int pos, bool prompt, bool head, bool batch = false);
     void layers(Pass p, int first, int end, int rows, int pos, const DraftWeights* draft = nullptr);
     void kda(const Pass& p, const KdaWeights& w, int index, int rows);
     void mla(const Pass& p, const MlaWeights& w, int index, int rows, int pos);
@@ -163,16 +191,18 @@ private:
     core::HeadRows head_rows() const;
     int cell_format() const { return kv_mode_ == kKvModeNvfp4 ? 5 : kv_mode_ == kKvModeFp8 ? 1 : 3; }
 
-    const Model& m_;
+    Model& m_;
     const int context_, kv_mode_;
     const bool draft_on_, dflash2_on_;
     const int spec_window_;
     int64_t next_ = 0;
     cudaStream_t stream_ = nullptr;
     cublasHandle_t blas_ = nullptr;
-    std::unique_ptr<core::DeviceArena> cache_, work_, draft_arena_;
-    float *state_ = nullptr, *rings_ = nullptr, *kv_scales_ = nullptr;
-    uint8_t* kv_ = nullptr;
+    std::unique_ptr<core::DeviceArena> cache_, draft_arena_;
+    std::shared_ptr<core::DeviceArena> work_;
+    core::PooledKv pooled_;
+    SlotRow slot_{};
+    BatchInput* slot_stage_ = nullptr;
     kernels::NativeExpertLayout layout_;
     Step steps_[kDecodeMax + 1], draft_graph_;
     bool cold_ = false;

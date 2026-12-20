@@ -1,6 +1,6 @@
 #pragma once
 
-#include "models/bailing_hybrid/meta.hpp"
+#include "models/bailing_hybrid/kernels/slots.hpp"
 
 #include <cstdint>
 
@@ -44,7 +44,7 @@ void kda_front(const float* q_in,
                int n_heads,
                int head_dim,
                int update_ring,
-               void* stream);
+               void* stream, SlotBatch batch = {});
 
 struct KdaReplay {
     float raw[3 * kDecodeMax * kInner];    // q, k, v at the actual window width
@@ -85,7 +85,7 @@ void kda_scan(float* state,
               int n_heads,
               int dk,
               int dv,
-              void* stream);
+              void* stream, SlotBatch batch = {});
 
 /// KDA gated RMSNorm (norm BEFORE gate, sigmoid activation):
 ///   out[t, h, d] = (o[t, h, d] * rsqrt(mean_d(o[t, h, d]^2) + eps) * w[d]) * sigmoid(z[t, h, d])

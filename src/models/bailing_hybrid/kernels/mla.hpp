@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/bailing_hybrid/kernels/slots.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -44,7 +46,7 @@ void mla_prepare_kv_and_rope(const float* q_raw,       // [T][n_heads * (nope + 
                              float eps,
                              float rope_theta,
                              int kv_mode,
-                             void* stream);
+                             void* stream, SlotBatch batch = {});
 
 /// Prepare masked rows at pos0 + 1 + j. Keep the normalized latent [B][kv_rank] and
 /// rotated key [B][rope_dim] in FP32 for kv_b and block attention. The cache is untouched.
@@ -138,7 +140,7 @@ void mla_decode_attend(const float* q_abs,
                        void* work,
                        int max_splits,
                        float* o_lat,
-                       void* stream);
+                       void* stream, SlotBatch batch = {});
 
 std::size_t mla_draft_workspace_bytes(int B, int n_heads, int kv_rank, int max_splits);
 

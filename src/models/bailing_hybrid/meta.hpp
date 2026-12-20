@@ -7,6 +7,7 @@ namespace basalt::models::bailing_hybrid {
 
 inline constexpr char kArch[] = "bailing_hybrid";
 inline constexpr int kLayers = 24, kPeriod = 4, kMlaLayers = kLayers / kPeriod, kKdaLayers = kLayers - kMlaLayers;
+inline constexpr int kMaxSlots = 16;
 inline constexpr int kHidden = 1536, kVocab = 157184, kContext = 131072;
 inline constexpr int kEos = 156895, kPad = 156892;
 inline constexpr int kHeads = 16, kDim = 128, kInner = kHeads * kDim;

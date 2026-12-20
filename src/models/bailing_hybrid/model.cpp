@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -83,6 +84,7 @@ struct DraftPlan {
 };
 
 DraftPlan draft_plan(const Pack& pack, const model::LoadRequest& req) {
+    if (req.sessions > 1) return {DraftKind::None, 1};
     if (pack.has_dflash2) {
         const int width = req.draft && !req.spec ? kDf2Block : std::clamp(req.spec, 1, kDf2Block);
         return {width > 1 ? DraftKind::DFlash2 : DraftKind::None, width};
@@ -106,6 +108,16 @@ uint64_t model_weight_bytes(const Pack& pack, DraftKind kind, int vocab) {
     return ((bytes + 255) & ~uint64_t(255)) + vocab * (kHidden + sizeof(float) + sizeof(int32_t) + sizeof(uint16_t));
 }
 
+// One fixed recurrent region and one contiguous range per MLA layer and
+// scale plane. Each range maps whole pages independently (Session::init).
+core::KvFloorShape pool_shape(int slots, int context, int mode, uint64_t granule) {
+    return {"", {slots, context, [=](int64_t positions) {
+        const uint64_t cache = core::kv_pages(positions * Session::row_bytes(mode), granule);
+        const uint64_t scales = mode == kKvModeFp8 ? core::kv_pages(positions * sizeof(float), granule) : 0;
+        return core::kv_pages(Session::recurrent_bytes(), granule) + kMlaLayers * (cache + scales);
+    }}};
+}
+
 // The dry run and load budget the same arenas, including the optional draft workspace.
 void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
             model::CardMemory& c) {
@@ -117,13 +129,20 @@ void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv
     c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    c.workspace = Session::workspace_bytes(context, kind, pack.dflash2_has_selector ? draft_vocab : 0);
+    if (req.sessions > 1) {
+        const auto granule = core::vmm::supported() ? core::vmm::granularity() : 0;
+        const auto shape = pool_shape(req.sessions, context, kv_mode, granule);
+        c.kv_full = shape.plan.bytes(core::kKvFloorFull);
+        c.kv = granule ? std::max(shape.plan.conv(context), shape.plan.bytes(req.kv_floor)) : c.kv_full;
+    }
+    c.workspace = Session::workspace_bytes(context, kind, pack.dflash2_has_selector ? draft_vocab : 0, req.sessions);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
 std::string check_request(const model::LoadRequest& req, int64_t ctx, const std::string& kv) {
     if (req.paths.size() != 1) return "expected one .basalt pack";
-    if (req.sessions > 1 || req.gpus.cards.size() > 1) return "requires one GPU and one slot";
+    if (req.gpus.cards.size() > 1) return "requires one GPU";
+    if (req.sessions < 1 || req.sessions > kMaxSlots) return "expected 1 to " + std::to_string(kMaxSlots) + " slots";
     if (ctx < 1 || ctx > kContext) return "context must be between 1 and " + std::to_string(kContext);
     if (Session::kv_mode(kv) < 0) return "expected fp16, fp8 or nvfp4 KV";
     return {};
@@ -191,6 +210,9 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     std::string err = check_request(req, ctx, req.kv);
     if (!err.empty()) return fail(err);
     context_ = (int) ctx;
+    slots_ = req.sessions;
+    batch_.set_slots(slots_);
+    if (slots_ > 1) log::info(kLog, "%d slots, speculative decoding disabled", slots_);
     const int kv_mode = Session::kv_mode(req.kv);
     fp8_ = kv_mode == kKvModeFp8;
     if (!pack_.open(req.paths.front(), err)) return fail(err);
@@ -332,9 +354,28 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
     } catch (const core::CudaError& e) {
         return fail(e.what());
     }
-    auto session = std::make_unique<Session>(*this, Session::kv_mode(req.kv));
-    if (auto r = session->init(); !r.ok()) return r;
-    sessions.push_back(std::move(session));
+    const int mode = Session::kv_mode(req.kv);
+    Session* first = nullptr;
+    for (int i = 0; i < slots_; ++i) {
+        auto session = std::make_unique<Session>(*this, mode);
+        if (auto r = session->init(first, i); !r.ok()) return r;
+        if (!first) first = session.get();
+        sessions.push_back(std::move(session));
+    }
+    if (slots_ > 1 && core::vmm::supported()) {
+        size_t free = 0, total = 0;
+        if (core::gpu_mem_info(&free, &total) != cudaSuccess) return fail("cannot size the KV pool");
+        model::CardMemory c;
+        budget(pack_, req, context_, mode, draft_vocab_size(), c);
+        const auto keep = c.reserve + c.runtime;
+        const uint64_t room = free > keep ? free - keep : 0;
+        const auto shape = pool_shape(slots_, context_, mode, core::vmm::granularity());
+        std::string err = core::kv_pool_context_refusal("", shape.plan, room);
+        if (!err.empty()) return {model::Status::Refused, err};
+        pool_.pool.set_budget(room);
+        if (!core::hold_kv_floor(pool_, req.kv_floor, shape, room, err)) return {model::Status::Refused, err};
+        log::info(kLog, "KV pool %llu MiB for %d slots", (unsigned long long) (room >> 20), slots_);
+    }
     return {};
 }
 
