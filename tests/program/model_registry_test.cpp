@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
         {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
         {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
         {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
+        {"Ling-3.0-tiny", "bailing_hybrid", "bailing_hybrid", 24, 1536, 128, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;
