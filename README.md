@@ -1,9 +1,18 @@
 # BrackWhale
 
-BrackWhale is a Blackwell inference research fork of [Basalt](https://github.com/jesdga95/basalt).
-It targets SM120, with Qwen4-35B-A3B as the performance baseline and [Muse Glimmer 1.5](docs/models/museglimmer.md) support from Basalt 0.10.0.
+BrackWhale is a Blackwell (`sm_120`) inference research fork of [Basalt](https://github.com/jesdga95/basalt) by **Jesús Gulfo (`jesdga95`)** and contributors.
+It targets SM120 with Qwen4-35B-A3B as a baseline, [Muse Glimmer 1.5](docs/models/museglimmer.md) from Basalt 0.10.0, and **BrackWhale-Tiny** ([`bailing_hybrid` / Ling-3.0-tiny](docs/models/bailing_hybrid.md)) with native NVFP4/FP8 quantization, NVFP4 KV cache, decoupled self-drafting, and a **0.450 ms Lite DFlash 2 + rank-256 bilinear selector** sidecar drafter.
 
-The fork keeps the upstream executable names, pack format and command line. Build with `cmake --workflow --preset release` and run `bin/basalt --version` from this checkout. See the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_LICENSES).
+### What's New in BrackWhale (`ling3/bailing-hybrid`)
+- **`bailing_hybrid` runtime** (`inclusionAI/Ling-3.0-tiny`, 18 KDA + 6 Gated MLA, 23×128E top-8 MoE, `fp16`/`fp8`/`nvfp4` KV cache) — see [docs/models/bailing_hybrid.md](docs/models/bailing_hybrid.md) for full architecture, commit breakdown, benchmarks, and file map.
+- **Approach A — Decoupled Pass-0 Self-Draft:** Multi-token verify (`T=1..9`) with exact single-launch 18-layer KDA rollback, 2.72 GB `mmap` BWDN v1 donor lookup, shared-KV multi-query MLA decode, and 49K empirical `--draft-vocab` head.
+- **Approach B — Lite DFlash 2 + Rank-256 Bilinear Selector:** 5-layer dense sidecar over a `2080`-cell sliding-window FP16 KV ring (`O(1)` latency through 128K), reusing Basalt's `row_logprobs` and `candidate_path` inside a single captured CUDA graph (**`828.5` Code / `859.5` Math / `519.5` Prose** avg, peaks **`927 / 953 / 687 tok/s`**, **`6.18 GiB`** VRAM at 128K on RTX 5070, **25/25** zero AR drift).
+- **Pre-packed weights:** [**BrackWhale 1.0** Hugging Face collection](https://huggingface.co/collections/thestashthai/brackwhale-10-6b281ce78ba8e5954265a5a6) — [`BrackWhale-Tiny-Preview`](https://huggingface.co/thestashthai/BrackWhale-Tiny-Preview) (Self-Draft & 24M Lite DFlash 2 + Selector) and [`Ling-3.0-tiny-NVFP4-Basalt`](https://huggingface.co/thestashthai/Ling-3.0-tiny-NVFP4-Basalt) (standalone stock PTQ & 2M QAT-healed base packs).
+
+### Credits
+Huge credit to **Jesús Gulfo (`jesdga95`)** and all contributors to [Basalt](https://github.com/jesdga95/basalt) (MIT License), whose `.basalt` v2 container, Blackwell kernels (`wgemm`, `gqa_window_attn_segs`, `row_logprobs`, `candidate_path`), and server runtime make this fork possible, and to **inclusionAI** for [`Ling-3.0-tiny`](https://huggingface.co/inclusionAI/Ling-3.0-tiny) (MIT License).
+
+The fork keeps the upstream executable names, pack format and command line. Build with `cmake --workflow --preset release` (or `-DBASALT_MODELS=bailing_hybrid`) and run `bin/basalt --version` from this checkout. See the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_LICENSES).
 
 ## Basalt
 
