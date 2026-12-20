@@ -127,6 +127,8 @@ inline uint32_t ascii_lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32
 /// (undefined = 1), so "flags == 0" means out of range.
 const uint16_t* cpt_flag_table();
 
+void pretok_bailing_hybrid(const char* text, size_t size, std::vector<size_t>& ends);
+
 /// Single-pass UTF-8 pre-tokenizer modes for the three-stage number / CJK-kana / word-punct-space rule family:
 /// - `Left3Resplit`: left-aligned \p{N}{1,3}, re-split CJK/kana runs containing non-word kana, coalesce unmatched runs.
 /// - `Right3Direct`: right-aligned \p{N} in groups of 3, emit CJK/kana runs whole, emit unmatched code points singly.

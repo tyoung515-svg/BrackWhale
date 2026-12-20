@@ -10,14 +10,18 @@
 
 namespace basalt::program::tokenizer {
 
-void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
+// bailing_hybrid drops marks from the word class. The optional prefix and punctuation
+// run consume greedily without backtracking, including a combining mark before a letter.
+//   '(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+
+template <bool Marks>
+static void split_words(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size == 0) return;
     if (ends.capacity() < size / 4 + 16) ends.reserve(size / 4 + 16);
     const uint8_t* s = (const uint8_t*) text;
     const uint16_t* table = cpt_flag_table();
-    constexpr uint16_t kLetterOrMark = kLetter | kMark;
-    constexpr uint16_t kNotPunct = kWhitespace | kLetter | kMark | kNumber;
+    constexpr uint16_t kWord = kLetter | (Marks ? kMark : 0);
+    constexpr uint16_t kNotPunct = kWhitespace | kWord | kNumber;
 
     size_t prev_end = 0;
     auto add = [&](size_t end) {
@@ -30,6 +34,11 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
 
         // (?i:'s|'t|'re|'ve|'m|'ll|'d)
         if (cur.cp == '\'' && cur.next < size) {
+            if (!Marks && s[cur.next] == 0xc5 && cur.next + 1 < size && s[cur.next + 1] == 0xbf) {
+                pos = cur.next + 2;   // U+017F folds to 's'
+                add(pos);
+                continue;
+            }
             const uint32_t c1 = ascii_lower(s[cur.next]);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
                 pos = cur.next + 1;
@@ -49,17 +58,17 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
         // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
         if (!(cur.cp == '\r' || cur.cp == '\n' || (cur.fl & kNumber))) {
             size_t run = 0;
-            if (cur.fl & kLetterOrMark) {
+            if (cur.fl & kWord) {
                 run = cur.next;
             } else {
                 size_t nxt_end = 0;
-                if (peek_flags(s, size, table, cur.next, nxt_end) & kLetterOrMark) run = nxt_end;
+                if (peek_flags(s, size, table, cur.next, nxt_end) & kWord) run = nxt_end;
             }
             if (run != 0) {
                 pos = run;
                 while (pos < size) {
                     size_t next = 0;
-                    if (!(peek_flags(s, size, table, pos, next) & kLetterOrMark)) break;
+                    if (!(peek_flags(s, size, table, pos, next) & kWord)) break;
                     pos = next;
                 }
                 add(pos);
@@ -128,6 +137,14 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
         pos = cur.next;
         add(pos);
     }
+}
+
+void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_words<true>(text, size, ends);
+}
+
+void pretok_bailing_hybrid(const char* text, size_t size, std::vector<size_t>& ends) {
+    split_words<false>(text, size, ends);
 }
 
 }  // namespace basalt::program::tokenizer
