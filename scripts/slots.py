@@ -159,37 +159,57 @@ def exercise(out, rows, ref, *, slots, temps, limit, stock=False, pair=False,
     return result
 
 
-def cache_check(out, rows, ref):
-    # Continue each of four slots at the last emitted token. The checkpoint
-    # contains every preceding token, including the earlier generated ones.
-    reused = []
+class Cached(engine.Server):
+    def __init__(self, proc):
+        super().__init__(proc)
+        self.prefill = []
+        self.admissions = []
 
-    class Cached(engine.Server):
-        def done(self, p, ids, req):
-            reused.append(int(p[8]))
-            return super().done(p[:8] + ["0"] + p[9:], ids, req)
+    def read(self):
+        p = super().read()
+        if p[0] == "PP" and self.prefill[-1:] != [int(p[1])]:
+            self.prefill.append(int(p[1]))
+        return p
 
-    cmd = [str(ROOT / "bin/basalt"), "--serve", "--model", str(MODEL), "--gpu", "0", "--kv", "nvfp4",
-           "--max-context", str(CTX), "--max-running", "4", "--spec", "8", "--prompt-cache", "2",
-           "--reproducible"]
+    def done(self, p, ids, req):
+        # The shared client expects a cold read. Check reuse per admission here.
+        self.admissions.append(dict(reused=int(p[8]), read=int(p[14]), prefill=self.prefill))
+        self.prefill = []
+        return super().done(p[:8] + ["0"] + p[9:], ids, req)
+
+
+def cache_run(out, rows, name, slots, *, stock=False, split=0, last_only=False):
+    binary = (BASE if stock else ROOT) / "bin/basalt"
+    cmd = [str(binary), "--serve", "--model", str(MODEL), "--gpu", "0", "--kv", "nvfp4",
+           "--max-context", str(CTX), "--prompt-cache", "2", "--reproducible"]
+    cmd += ["--max-running", str(slots), "--spec", "8"] if slots > 1 else ["--spec", "0", "--suffix-draft", "0"]
+    if last_only:
+        cmd += ["--turn-token", "-1"]
     print("launch", cmd)
-    with (out / "cache.stderr").open("x") as log, subprocess.Popen(
+    with (out / f"{name}.stderr").open("x") as log, subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1
     ) as proc:
         try:
             server = Cached(proc)
-            server.ready(0, 4, CTX)
-            split = min(8, min(map(len, ref)) - 1)
-            if split < 2:
-                raise RuntimeError("need at least three tokens for the cache test")
-            first = server.run(requests(rows, split, 0), 4)
-            follow = [(k, pre + r.ids) for (k, pre), r in zip(rows, first, strict=True)]
-            tail = server.run(requests(follow, 64 - split, 0), 4)
-            ids = [r.ids + s.ids for r, s in zip(first, tail, strict=True)]
-            engine.save_json(out / "cache.json", dict(reused=reused, ids=ids, split=split, info=server.info))
-            compare(rows, ref, ids, "cached continuation")
-            if reused[4:] != [len(pre) - 1 for _, pre in follow]:
-                raise RuntimeError(f"expected live slot reuse, got {reused}")
+            server.ready(0, slots, CTX)
+            ids, replay = [], []
+            for start in range(0, len(rows), slots):
+                group = rows[start:start + slots]
+                first = generate([server], None, requests(group, split or 64, 0), slots)
+                if not split:
+                    ids.extend(r.ids for r in first)
+                    continue
+                # The last emitted token has yet to enter the live state.
+                follow = [(k, pre + r.ids) for (k, pre), r in zip(group, first, strict=True)]
+                tail = generate([server], None, requests(follow, 64 - split, 0), slots)
+                ids.extend(r.ids + s.ids for r, s in zip(first, tail, strict=True))
+                # The live end now exceeds the prompt. Rewind to its saved
+                # checkpoint, with the other slots admitted in the same order.
+                again = generate([server], None, requests(group, 64, 0), slots)
+                replay.extend(r.ids for r in again)
+            evidence = dict(ids=ids, replay=replay, split=split, info=server.info, cmd=cmd,
+                            admissions=server.admissions, reused=[a["reused"] for a in server.admissions])
+            engine.save_json(out / f"{name}.json", evidence)
         finally:
             signal.alarm(0)
             with contextlib.suppress(BrokenPipeError):
@@ -200,7 +220,56 @@ def cache_check(out, rows, ref):
                 proc.kill()
                 proc.wait()
     if proc.returncode:
-        raise RuntimeError(f"cache engine exited with {proc.returncode}")
+        raise RuntimeError(f"{name} exited with {proc.returncode}")
+    return evidence
+
+
+def check_cache_reads(rows, result, slots, last_only=False):
+    expected = []
+    split = result["split"]
+    for start in range(0, len(rows), slots):
+        group = rows[start:start + slots]
+        ends = [len(pre) - 1 for _, pre in group]
+        # <role> ASS opens the reply in the pinned Tiny vocabulary.
+        cuts = ends if last_only else [
+            max(i for i in range(len(pre) - 1) if pre[i:i + 2] == [157151, 8469]) for _, pre in group
+        ]
+        for cut, end in zip(cuts, ends):
+            expected.append(dict(reused=0, read=end + 1, prefill=[end] if last_only else [cut, end]))
+        if split:
+            expected.extend(dict(reused=end + split, read=1, prefill=[]) for end in ends)
+            for cut, end in zip(cuts, ends):
+                expected.append(dict(reused=cut, read=end + 1 - cut, prefill=[] if last_only else [end]))
+    if result["admissions"] != expected:
+        raise RuntimeError(f"unexpected cache reads {result['admissions']}, expected {expected}")
+
+
+def cache_check(out, rows, uncached):
+    # A turn checkpoint splits prefill before the assistant header. Compare
+    # the exact same prefill calls, including in the uninterrupted reference.
+    stock = cache_run(out, rows, "cache-stock-n1", 1, stock=True)
+    full = cache_run(out, rows, "cache-full-n4", 4)
+    split = min(8, min(map(len, stock["ids"] + uncached)) - 1)
+    if split < 2:
+        raise RuntimeError("need at least three tokens for the cache test")
+    solo = cache_run(out, rows, "cache-n1", 1, split=split)
+    batch = cache_run(out, rows, "cache", 4, split=split)
+    # With the checkpoint at the last token, prefill also matches cache off.
+    last = cache_run(out, rows, "cache-last-n4", 4, split=split, last_only=True)
+    for (key, _), raw, cached in zip(rows, uncached, stock["ids"], strict=True):
+        if delta := engine.difference(raw, cached):
+            print("stock n1 cache off vs on", key, delta)
+    check_cache_reads(rows, stock, 1)
+    check_cache_reads(rows, full, 4)
+    compare(rows, stock["ids"], full["ids"], "cached uninterrupted n4")
+    for result, slots, last_only, ref, label in [
+        (solo, 1, False, stock["ids"], "cached n1"),
+        (batch, 4, False, stock["ids"], "cached n4"),
+        (last, 4, True, uncached, "last-token n4"),
+    ]:
+        check_cache_reads(rows, result, slots, last_only)
+        compare(rows, ref, result["ids"], label + " live continuation")
+        compare(rows, ref, result["replay"], label + " checkpoint replay")
 
 
 def logged(out, name, cmd):
@@ -209,7 +278,7 @@ def logged(out, name, cmd):
         subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=180, check=True)
 
 
-def checks(out, rows):
+def batch_check(out, rows):
     cmd = [str(ROOT / "bin/basalt"), "--model", str(MODEL), "--gpu", "0", "--kv", "nvfp4",
            "--max-context", str(CTX), "--max-running", "4", "--spec", "8", "--max-new", "4",
            "--tokens", ",".join(map(str, rows[0][1])), "--diag-batch-check"]
@@ -218,10 +287,34 @@ def checks(out, rows):
     if "PASSED" not in log or "speculative decoding disabled" not in log or "batch check: 0 windows" in log:
         raise RuntimeError("missing bitwise batch check or speculative policy log")
     print("bitwise batch check passed")
+
+
+def kernel_check(out):
     logged(out, "build-slots.log", ["cmake", "--build", "build-tinyslots", "--parallel", "4",
                                     "--target", "bailing_hybrid_slots_test"])
     logged(out, "kernel-parity.log", ["build-tinyslots/bailing_hybrid_slots_test"])
-    logged(out, "serve-launcher.log", [sys.executable, "-B", "-m", "unittest", "tools.test_serve_launcher"])
+
+
+def smoke(out, rows):
+    ref = {}
+    exercise(out, rows, ref, stock=True, slots=1, temps=[0], limit=64)
+    failures = []
+    for label, check in [
+        ("solo", lambda: exercise(out, rows, ref, slots=1, temps=[0], limit=64)),
+        ("batch", lambda: exercise(out, rows, ref, slots=4, temps=[0], limit=64)),
+        ("cache", lambda: cache_check(out, rows, ref[0])),
+        ("logits", lambda: batch_check(out, rows)),
+        ("kernels", lambda: kernel_check(out)),
+        ("launcher", lambda: logged(out, "serve-launcher.log", [
+            sys.executable, "-B", "-m", "unittest", "tools.test_serve_launcher"])),
+    ]:
+        try:
+            check()
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            print("FAIL", label, exc)
+            failures.append(exc)
+    if failures:
+        raise ExceptionGroup("Tiny slot smoke failed", failures)
 
 
 def run(phase, out):
@@ -241,10 +334,7 @@ def run(phase, out):
     print(meta["gpu"], engine.PLACEMENT)
     ref = {}
     if phase == "smoke":
-        for stock, n in [(True, 1), (False, 1), (False, 4)]:
-            exercise(out, rows, ref, stock=stock, slots=n, temps=[0], limit=64)
-        cache_check(out, rows, ref[0])
-        checks(out, rows)
+        smoke(out, rows)
     elif phase == "parity":
         exercise(out, rows, ref, stock=True, slots=1, temps=[0, 1, "mixed"], limit=256)
         for n in WIDTHS:
