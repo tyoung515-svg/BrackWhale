@@ -7,6 +7,8 @@
 
 namespace basalt::models::bailing_hybrid {
 
+enum class DraftKind { None, Self, DFlash2 };
+
 class Model final : public model::LoadedModel {
 public:
     explicit Model(bool capture, std::string draft_vocab = {})
@@ -17,8 +19,10 @@ public:
     static constexpr size_t kMlaSplitBytes = kMlaLayers * 2 * kInner * kRank * sizeof(uint16_t);
     uint64_t weight_bytes() const;
     bool draft_on() const { return spec_window_ > 1; }
+    DraftKind draft_kind() const { return draft_kind_; }
     int spec_window() const { return spec_window_; }
     const DraftWeights& draft_weights() const { return draft_weights_; }
+    const Df2Weights& dflash2_weights() const { return dflash2_weights_; }
     const Fp8Matrix& draft_output() const { return output_draft_.rows ? output_draft_ : weights_.output; }
     const int32_t* draft_vocab_ids() const { return draft_vocab_ids_; }
     int draft_vocab_size() const { return output_draft_.rows ? output_draft_.rows : kVocab; }
@@ -35,11 +39,13 @@ private:
     Pack pack_;
     Weights weights_;
     DraftWeights draft_weights_;
+    Df2Weights dflash2_weights_;
     std::string draft_vocab_file_;
     std::vector<int32_t> draft_ids_host_;
     Fp8Matrix output_draft_;
     const int32_t* draft_vocab_ids_ = nullptr;
     DonorTable donor_table_;
+    DraftKind draft_kind_ = DraftKind::None;
     int spec_window_ = 1;
     std::array<const uint16_t*, kMlaLayers> kv_b_{};   // interleaved [head][K then V][rank] for prefill
     std::unique_ptr<core::DeviceArena> arena_;

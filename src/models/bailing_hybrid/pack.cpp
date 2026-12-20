@@ -43,7 +43,35 @@ bool check_experts(const core::ModelFile& file, std::string& err) {
     return false;
 }
 
-// The two sections have the same innermost-first shape and offset convention.
+bool check_dflash2(const Json& geo, std::string& err) {
+    constexpr std::pair<const char*, int> fields[] = {
+        {"version", 1}, {"layers", kDf2Layers}, {"n_head", kDf2Heads}, {"n_kv", kDf2KvHeads},
+        {"head_dim", kDf2HeadDim}, {"ff", kDf2FF}, {"block_size", kDf2Block},
+        {"window", kDf2Window}, {"ring_cap", kDf2RingCap}};
+    for (const auto& [key, value] : fields) {
+        if (!equals(geo.get(key), value)) {
+            err = std::string("missing or unsupported dflash2.") + key;
+            return false;
+        }
+    }
+    const auto* theta = geo.get("rope_theta");
+    const auto* eps = geo.get("rms_norm_eps");
+    if (!theta || !theta->is_number() || theta->num() != kDf2Theta ||
+        !eps || !eps->is_number() || eps->num() != 1e-6) {
+        err = "missing or unsupported dflash2.rope_theta or dflash2.rms_norm_eps";
+        return false;
+    }
+    const auto* taps = geo.get("tap_layers");
+    for (int i = 0; i < kDf2Taps; ++i) {
+        if (!taps || !taps->is_array() || taps->items.size() != kDf2Taps || !equals(&taps->items[i], kDf2TapLayers[i])) {
+            err = "missing or unsupported dflash2.tap_layers";
+            return false;
+        }
+    }
+    return true;
+}
+
+// The weight sections share the same innermost-first shape and offset convention.
 struct TensorIndex {
     const Json& tensors;
     std::string section;
@@ -70,6 +98,13 @@ struct TensorIndex {
         }
         ranges.emplace_back(off->u64(), off->u64() + bytes);
         return base ? base + off->u64() : nullptr;
+    }
+
+    Fp8Matrix fp8(const std::string& name, int rows, int k, uint64_t& scale_count) {
+        auto* scales = base ? reinterpret_cast<uint16_t*>(base + section_bytes) + scale_count : nullptr;
+        scale_count += rows;
+        return {(*this)(name, kFp8, k, rows), reinterpret_cast<const float*>((*this)(name + ".scale", kF32, rows)),
+                scales, rows, k};
     }
 
     bool finish() {
@@ -122,6 +157,18 @@ bool Pack::open(const std::string& path, std::string& err) {
     if (!bind(check, nullptr, err)) return false;
     const auto* draft = meta.get("draft");
     has_draft = draft && file.find("draft/weights");
+    const auto* df2 = meta.get("dflash2");
+    const auto* index = meta.get("dflash2_tensors");
+    const auto* section = file.find("dflash2/weights");
+    has_dflash2 = df2 && index && section;
+    if (df2 || index || section) {
+        if (!has_dflash2 || !df2->is_object() || !index->is_object()) {
+            err = "missing or malformed dflash2 geometry, tensor index or weights section";
+            return false;
+        }
+        Df2Weights df2_check;
+        if (!check_dflash2(*df2, err) || !bind_dflash2(df2_check, nullptr, err)) return false;
+    }
     if (!has_draft) return true;
     if (!equals(draft->get("block_size"), kDraftBlock) || !equals(draft->get("core_start"), kDraftCoreStart) ||
         !equals(draft->get("p0_rank"), kDraftRank) || draft_weight_bytes() != 77977600 ||
@@ -146,9 +193,7 @@ bool Pack::bind(Weights& w, uint8_t* dense, std::string& err) {
         return reinterpret_cast<uint16_t*>(tensor(name, kBf16, k, rows));
     };
     auto fp8 = [&](const std::string& name, int rows, int k) {
-        auto* scales = dense ? reinterpret_cast<uint16_t*>(dense + dense_bytes) + scale_count : nullptr;
-        scale_count += rows;
-        return Fp8Matrix{tensor(name, kFp8, k, rows), f32(name + ".scale", rows), scales, rows, k};
+        return tensor.fp8(name, rows, k, scale_count);
     };
     w.embedding = bf16("token_embd", kVocab, kHidden);
     w.output_norm = f32("output_norm", kHidden);
@@ -194,6 +239,42 @@ bool Pack::bind(Weights& w, uint8_t* dense, std::string& err) {
             l.router = f32(b + "ffn_gate_inp", kHidden, kExperts);
             l.bias = f32(b + "ffn_gate_bias", kExperts);
         }
+    }
+    return tensor.finish();
+}
+
+bool Pack::bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err) {
+    if (!has_dflash2) {
+        err = "pack has no dflash2 weights";
+        return false;
+    }
+    dflash2_scale_count = 0;
+    TensorIndex tensor{*file.meta().get("dflash2_tensors"), "dflash2/weights", file.find("dflash2/weights")->bytes,
+                       base, err, {}};
+    auto f32 = [&](const std::string& name, int cols, int rows = 0) {
+        return reinterpret_cast<const float*>(tensor(name, kF32, cols, rows));
+    };
+    auto fp8 = [&](const std::string& name, int rows, int k) {
+        return tensor.fp8(name, rows, k, dflash2_scale_count);
+    };
+    w.fc = fp8("dflash2.fc", kHidden, kDf2TapWidth);
+    w.hidden_norm = f32("dflash2.hidden_norm", kHidden);
+    w.norm = f32("dflash2.norm", kHidden);
+    w.mask_rows = f32("dflash2.mask_rows", kHidden, kDf2Drafts);
+    for (int i = 0; i < kDf2Layers; ++i) {
+        auto& l = w.layers[i];
+        const std::string b = "dflash2.blk." + std::to_string(i) + ".";
+        l.attn_norm = f32(b + "attn_norm", kHidden);
+        l.ffn_norm = f32(b + "ffn_norm", kHidden);
+        l.q_norm = f32(b + "q_norm", kDf2HeadDim);
+        l.k_norm = f32(b + "k_norm", kDf2HeadDim);
+        l.q = fp8(b + "attn_q", kDf2QWidth, kHidden);
+        l.k = fp8(b + "attn_k", kDf2KvWidth, kHidden);
+        l.v = fp8(b + "attn_v", kDf2KvWidth, kHidden);
+        l.o = fp8(b + "attn_o", kHidden, kDf2QWidth);
+        l.gate = fp8(b + "ffn_gate", kDf2FF, kHidden);
+        l.up = fp8(b + "ffn_up", kDf2FF, kHidden);
+        l.down = fp8(b + "ffn_down", kHidden, kDf2FF);
     }
     return tensor.finish();
 }

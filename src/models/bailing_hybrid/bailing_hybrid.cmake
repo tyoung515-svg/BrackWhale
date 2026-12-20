@@ -3,6 +3,7 @@ add_library(model_bailing_hybrid STATIC
   src/models/bailing_hybrid/pack.cpp
   src/models/bailing_hybrid/model.cpp
   src/models/bailing_hybrid/session.cpp
+  src/models/bailing_hybrid/kernels/dflash2.cu
   src/models/bailing_hybrid/kernels/draft_ops.cu
   src/models/bailing_hybrid/kernels/kda.cu
   src/models/bailing_hybrid/kernels/mla.cu

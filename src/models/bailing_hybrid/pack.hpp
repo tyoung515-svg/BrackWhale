@@ -64,6 +64,17 @@ struct DraftWeights {
     std::array<DraftLayer, kLayers> layers;
 };
 
+struct Df2Layer {
+    const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+    Fp8Matrix q, k, v, o, gate, up, down;
+};
+
+struct Df2Weights {
+    Fp8Matrix fc;
+    const float *hidden_norm = nullptr, *norm = nullptr, *mask_rows = nullptr;
+    std::array<Df2Layer, kDf2Layers> layers;
+};
+
 class DonorTable {
 public:
     bool open(const core::ModelFile& file, std::string& err);
@@ -85,14 +96,19 @@ struct Pack {
     core::ModelFile file;
     model::ModelDesc desc;
     uint64_t dense_bytes = 0, scale_count = 0;
-    bool has_draft = false;
+    uint64_t dflash2_scale_count = 0;
+    bool has_draft = false, has_dflash2 = false;
 
     // The GGUF section stays in file order. BF16 scales follow it, then the expert pointer tables.
     uint64_t weight_bytes() const { return dense_bytes + scale_count * 2 + kRouted * sizeof(unsigned long long); }
     uint64_t draft_weight_bytes() const { return has_draft ? file.find("draft/weights")->bytes : 0; }
+    uint64_t dflash2_weight_bytes() const {
+        return has_dflash2 ? file.find("dflash2/weights")->bytes + dflash2_scale_count * sizeof(uint16_t) : 0;
+    }
     bool open(const std::string& path, std::string& err);
     bool bind(Weights& w, uint8_t* dense, std::string& err);
     bool bind_draft(DraftWeights& w, uint8_t* base, std::string& err) const;
+    bool bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err);
 };
 
 }  // namespace basalt::models::bailing_hybrid

@@ -1,4 +1,5 @@
 #include "models/bailing_hybrid/session.hpp"
+#include "models/bailing_hybrid/kernels/dflash2.hpp"
 #include "models/bailing_hybrid/kernels/draft_ops.hpp"
 #include "models/bailing_hybrid/kernels/router_noaux.hpp"
 
@@ -11,6 +12,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -49,6 +51,16 @@ constexpr int kWork = std::max({kKdaWork, kMlaWork, 2 * kDense, 2 * kTop * kHidd
 // latents, rotated keys and interleaved and split KV.
 constexpr int kDraftMlaWork = kMlaInputs + kHeads * kRank + kCache + 4 * kInner;
 static_assert(kDecodeMax <= wg::kRows && kDecodeMax * kTop <= bk::kPlanMaxPairs);
+static_assert(kDf2Block <= kDecodeMax && kDf2Drafts <= kDraftBlock && kDf2FF <= kDense);
+// Rejected rows and the next anchor block cannot overwrite any live prefix cell.
+static_assert(kDf2RingCap >= kDf2Window - 1 + kDecodeMax);
+
+bk::RopeSpec df2_rope() {
+    bk::RopeSpec rope;
+    rope.rot = kDf2HeadDim;
+    rope.theta = kDf2Theta;
+    return rope;
+}
 
 struct ArenaLayout {
     core::DeviceArena* arena;
@@ -80,7 +92,7 @@ wg::Matrix bf16_matrix(const uint16_t* w, int n, float* y) {
 }
 
 // Each decode product finishes before the next uses its split sums and tickets.
-wg::Workspace window_workspace(bool draft_on) {
+wg::Workspace window_workspace(DraftKind kind) {
     wg::Workspace ws;
     auto need = [&](wg::Format fmt, int k, std::initializer_list<int> widths, wg::Epilogue epi = wg::Epilogue::Store) {
         wg::Call c;
@@ -98,9 +110,16 @@ wg::Workspace window_workspace(bool draft_on) {
     need(wg::Format::F8, kHidden, {kInner, kInner});
     need(wg::Format::F8, kInner, {kHidden}, wg::Epilogue::Add);
     need(wg::Format::Bf16, kHidden, {kQuery, kCache});
-    if (draft_on) {
-        need(wg::Format::Bf16, kHidden, {kHeads});
+    need(wg::Format::Bf16, kHidden, {kHeads});
+    if (kind == DraftKind::Self) {
         need(wg::Format::Bf16, kRank, {2 * kInner});
+    } else if (kind == DraftKind::DFlash2) {
+        need(wg::Format::F8, kDf2TapWidth, {kHidden});
+        need(wg::Format::F8, kHidden, {kDf2KvWidth, kDf2KvWidth});
+        need(wg::Format::F8, kHidden, {kDf2QWidth, kDf2KvWidth, kDf2KvWidth});
+        need(wg::Format::F8, kDf2QWidth, {kHidden}, wg::Epilogue::Add);
+        need(wg::Format::F8, kHidden, {kDf2FF, kDf2FF});
+        need(wg::Format::F8, kDf2FF, {kHidden}, wg::Epilogue::Add);
     }
     need(wg::Format::Bf16, kQuery, {kQWidth});
     need(wg::Format::Bf16, kInner, {kHidden}, wg::Epilogue::Add);
@@ -237,7 +256,7 @@ struct ScopedProf {
 
 }  // namespace
 
-size_t Session::Scratch::layout(int context, bool draft_on, core::DeviceArena* arena) {
+size_t Session::Scratch::layout(int context, DraftKind kind, core::DeviceArena* arena) {
     const int rows = std::max(kDecodeMax, std::min(context, kChunk)), pairs = rows * kTop;
     ArenaLayout take{arena};
     take(h, rows * kHidden);
@@ -252,13 +271,14 @@ size_t Session::Scratch::layout(int context, bool draft_on, core::DeviceArena* a
     k_rope_f16 = work ? c_kv_bf16 + keys * kRank : nullptr;
     kv_expanded_bf16 = work ? k_rope_f16 + keys * kRope : nullptr;
     static_assert(kDense >= 2 * kInner);   // FP8 FFN rows or BF16 attention rows
-    take(act, std::max(wg::act_bytes(kDense), (size_t) rows * kDense));
-    ws = window_workspace(draft_on);
+    const int prompt_width = kind == DraftKind::DFlash2 ? std::max(kDense, kDf2TapWidth) : kDense;
+    take(act, std::max(wg::act_bytes(kDense), (size_t) rows * prompt_width));
+    ws = window_workspace(kind);
     take(ws.partial, ws.partial_floats);
     take(ws.tickets, ws.tickets_n);
     take(scales, rows);
-    take(attention, std::max(mla_decode_workspace_bytes(kDecodeMax, kHeads, kRank, kSplits),
-                             draft_on ? mla_draft_workspace_bytes(kDraftBlock, kHeads, kRank, kSplits) : size_t(0)));
+    const size_t draft_attn = kind == DraftKind::Self ? mla_draft_workspace_bytes(kDraftBlock, kHeads, kRank, kSplits) : 0;
+    take(attention, std::max(mla_decode_workspace_bytes(kDecodeMax, kHeads, kRank, kSplits), draft_attn));
     take(router, rows * kExperts);
     take(weights, pairs);
     take(ids, pairs);
@@ -286,10 +306,32 @@ size_t Session::Scratch::layout(int context, bool draft_on, core::DeviceArena* a
     return take.bytes;
 }
 
-size_t Session::DraftScratch::layout(core::DeviceArena* arena) {
+size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2) {
     ArenaLayout take{arena};
+    // Both drafters verify through the target and can keep just a prefix.
     take(state_snap, recurrent_bytes() / sizeof(float));
     take(kda_replay, kKdaLayers);
+    if (df2) {
+        take(df2->kv, Df2Scratch::kRingValues);
+        if (arena) {
+            for (int i = 0; i < kDf2Layers; ++i) {
+                auto* k = df2->kv + 2 * i * Df2Scratch::kPlane;
+                df2->ring[i] = {k, k + Df2Scratch::kPlane};
+            }
+        }
+        take(df2->taps_bf16, kChunk * kDf2TapWidth);
+        take(df2->commit_pos3, kChunk * 3);
+        take(df2->x, kDf2Block * kHidden);
+        take(df2->q, kDf2Block * kDf2QWidth);
+        take(df2->qo, kDf2Block * kDf2QWidth);
+        take(df2->gate, kDf2Block * kDf2FF);
+        take(df2->up, kDf2Block * kDf2FF);
+        take(df2->att_scr, bk::gqa_decode_scratch_floats(kDf2Window + kDf2Block, kDf2Block, kDf2Heads, kDf2HeadDim));
+        take(df2->argmax_work, kDf2Drafts * 96);
+        take(df2->ctrl, 1);
+        take(df2->result, 1);
+        return take.bytes;
+    }
     take(h, kDecodeMax * kHidden);
     take(xn, kDecodeMax * kHidden);
     take(out, kDecodeMax * kHidden);
@@ -302,9 +344,11 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena) {
     return take.bytes;
 }
 
-size_t Session::workspace_bytes(int context, bool draft_on) {
-    return core::cuda_malloc_bytes(Scratch{}.layout(context, draft_on, nullptr)) +
-           (draft_on ? core::cuda_malloc_bytes(DraftScratch{}.layout(nullptr)) : 0);
+size_t Session::workspace_bytes(int context, DraftKind kind) {
+    const size_t bytes = core::cuda_malloc_bytes(Scratch{}.layout(context, kind, nullptr));
+    if (kind == DraftKind::None) return bytes;
+    Df2Scratch df2{};
+    return bytes + core::cuda_malloc_bytes(DraftScratch{}.layout(nullptr, kind == DraftKind::DFlash2 ? &df2 : nullptr));
 }
 
 model::Result Session::init() {
@@ -314,9 +358,12 @@ model::Result Session::init() {
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaMallocHost(&stage_, 3 * kWindow * sizeof(int32_t)) != cudaSuccess)
         return fail("cannot create the decode stream or staging buffer");
-    if (draft_on_ && (cudaMallocHost(&draft_ctrl_host_, sizeof(DraftControl)) != cudaSuccess ||
-                      cudaMallocHost(&draft_output_host_, sizeof(DraftOutput)) != cudaSuccess))
-        return fail("cannot allocate draft staging buffers");
+    if (draft_on_) {
+        const auto status = dflash2_on_ ? cudaMallocHost(&df2_ctrl_host_, sizeof(Df2Control))
+                                        : cudaMallocHost(&draft_ctrl_host_, sizeof(DraftControl));
+        if (status != cudaSuccess || cudaMallocHost(&draft_output_host_, sizeof(DraftOutput)) != cudaSuccess)
+            return fail("cannot allocate draft staging buffers");
+    }
     if (cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas_, stream_) != CUBLAS_STATUS_SUCCESS)
         return fail("cannot initialize cuBLAS for prefill");
     try {
@@ -326,17 +373,25 @@ model::Result Session::init() {
         rings_ = state_ + kKdaLayers * kState;
         kv_ = static_cast<uint8_t*>(cache_->alloc(cells * row_bytes(kv_mode_)));
         if (kv_mode_ == kKvModeFp8) kv_scales_ = static_cast<float*>(cache_->alloc(cells * sizeof(float), alignof(float)));
-        size_t bytes = workspace_bytes(context_, draft_on_);
+        const size_t bytes = core::cuda_malloc_bytes(s_.layout(context_, m_.draft_kind(), nullptr));
         if (draft_on_) {
-            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr));
+            auto* df2 = dflash2_on_ ? &df2_ : nullptr;
+            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr, df2));
             draft_arena_ = std::make_unique<core::DeviceArena>(draft_bytes, m_.device());
-            d_.layout(draft_arena_.get());
-            bytes -= draft_bytes;
+            d_.layout(draft_arena_.get(), df2);
             if (cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
                 return fail("cannot initialize the draft anchor state");
         }
         work_ = std::make_unique<core::DeviceArena>(bytes, m_.device());
-        s_.layout(context_, draft_on_, work_.get());
+        s_.layout(context_, m_.draft_kind(), work_.get());
+        if (dflash2_on_) {
+            static_assert(kDf2KvWidth <= kHidden && kHidden <= kWork);
+            df2_.ctx = s_.xn;
+            df2_.kb = s_.out;
+            df2_.vb = s_.work;
+            if (cudaMemsetAsync(df2_.result, 0, sizeof(DraftOutput), stream_) != cudaSuccess)
+                return fail("cannot initialize draft output");
+        }
         if (s_.ws.tickets_n && cudaMemsetAsync(s_.ws.tickets, 0, s_.ws.tickets_n * sizeof(int32_t), stream_) != cudaSuccess)
             return fail("cannot clear split-K tickets");
     } catch (const core::CudaError& e) {
@@ -360,6 +415,7 @@ Session::~Session() {
     for (auto* p : draw_buffers_) cudaFree(p);
     if (stage_) cudaFreeHost(stage_);
     if (draft_ctrl_host_) cudaFreeHost(draft_ctrl_host_);
+    if (df2_ctrl_host_) cudaFreeHost(df2_ctrl_host_);
     if (draft_output_host_) cudaFreeHost(draft_output_host_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -697,6 +753,61 @@ void Session::layers(Pass p, int first, int end, int rows, int pos, const DraftW
         // The last draft layer still routes on the anchor but only the masks need its FFN output.
         const int skip = draft && i == kLayers - 1;
         ffn(p, l, rows - skip, skip);
+        if (dflash2_on_ && !p.drafting) {
+            for (int slot = 0; slot < kDf2Taps; ++slot)
+                if (i == kDf2TapLayers[slot]) df2_capture_tap_bf16(p.h, df2_.taps_bf16, rows, slot, stream_);
+        }
+    }
+}
+
+model::Result Session::df2_reset(int pos) {
+    // Attention stages whole tiles, including masked values before a restored prefix.
+    if (cudaMemsetAsync(df2_.kv, 0, Df2Scratch::kRingValues * sizeof(uint16_t), stream_) != cudaSuccess)
+        return fail("cannot reset dflash2 KV rings");
+    df2_min_pos_ = pos;
+    return {};
+}
+
+void Session::df2_commit_prompt(int rows, int pos) {
+    const auto& w = m_.dflash2_weights();
+    const auto rope = df2_rope();
+    // The prefill loop synchronizes before reusing the pinned position for the next chunk.
+    *stage_ = pos;
+    if (cudaMemcpyAsync(s_.position, stage_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        throw std::runtime_error("dflash2 prompt position upload failed");
+    df2_fill_pos3(s_.position, rows, df2_.commit_pos3, stream_);
+    bk::fp8_a8_quantize_bf16(df2_.taps_bf16, kDf2TapWidth, rows, s_.act, s_.scales, stream_);
+    prompt_project(w.fc, df2_.ctx, rows);
+    // The normalized BF16 rows are consumed before the first V projection reuses this storage.
+    auto* norm = reinterpret_cast<uint16_t*>(s_.work);
+    wg::norm_pack(df2_.ctx, w.hidden_norm, kEps, kHidden, rows, norm, nullptr, stream_);
+    bk::fp8_a8_quantize_bf16(norm, kHidden, rows, s_.act, s_.scales, stream_);
+    for (int i = 0; i < kDf2Layers; ++i) {
+        const auto& l = w.layers[i];
+        const auto& ring = df2_.ring[i];
+        prompt_project(l.k, df2_.kb, rows);
+        prompt_project(l.v, df2_.vb, rows);
+        bk::attn_qk_prepare(nullptr, df2_.kb, df2_.vb, nullptr, l.k_norm, kEps, rope, df2_.commit_pos3, rows, 0,
+                            kDf2KvHeads, nullptr, ring.k, ring.v, pos, stream_, kDf2HeadDim, false, kDf2RingCap);
+    }
+}
+
+void Session::df2_commit_decode(int rows) {
+    const auto& w = m_.dflash2_weights();
+    const auto rope = df2_rope();
+    wg::Call fc;
+    fc.fmt = wg::Format::F8;
+    fc.K = kDf2TapWidth;
+    fc.m[0] = fp8_matrix(w.fc, df2_.ctx);
+    wg::gemm(fc, df2_.taps_bf16, rows, s_.ws, stream_);
+    wg::norm_pack(df2_.ctx, w.hidden_norm, kEps, kHidden, rows, s_.act, nullptr, stream_);
+    df2_fill_pos3(s_.position, rows, df2_.commit_pos3, stream_);
+    for (int i = 0; i < kDf2Layers; ++i) {
+        const auto& l = w.layers[i];
+        const auto& ring = df2_.ring[i];
+        decode_product(wg::Format::F8, kHidden, {fp8_matrix(l.k, df2_.kb), fp8_matrix(l.v, df2_.vb)}, rows);
+        bk::attn_qk_prepare(nullptr, df2_.kb, df2_.vb, nullptr, l.k_norm, kEps, rope, df2_.commit_pos3, rows, 0,
+                            kDf2KvHeads, nullptr, ring.k, ring.v, 0, stream_, kDf2HeadDim, false, kDf2RingCap, s_.position);
     }
 }
 
@@ -715,6 +826,10 @@ void Session::forward(int rows, int pos, bool prompt, bool want_head) {
     }
     layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false},
            0, kLayers, rows, pos);
+    if (dflash2_on_) {
+        if (prompt) df2_commit_prompt(rows, pos);
+        else df2_commit_decode(rows);
+    }
     if (want_head) {
         ScopedProf _p(kProfLmHead, prompt, stream_);
         // A width has one captured head. Tail-only draws select its last row outside the graph.
@@ -740,7 +855,10 @@ model::Result Session::begin(const int32_t* tokens, int n, int64_t pos) {
     }
     if (!pos && cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
         return fail("cannot reset KDA state and convolution rings");
-    if (draft_on_) commit_history((int) pos);
+    if (dflash2_on_ && !pos) {
+        if (auto r = df2_reset(0); !r.ok()) return r;
+    }
+    if (m_.draft_kind() == DraftKind::Self) commit_history((int) pos);
     window_valid_ = false;
     window_T_ = 0;
     next_ = pos;
@@ -762,7 +880,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
             return fail("prefill failed");
-        if (draft_on_) {
+        if (m_.draft_kind() == DraftKind::Self) {
             token_hist_.insert(token_hist_.end(), r.tokens + done, r.tokens + done + rows);
             commit_history((int) next_ + rows);
         }
@@ -878,7 +996,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 return fail("cannot read the last logits");
         }
         if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("decode window failed");
-        if (draft_on_) token_hist_.insert(token_hist_.end(), stage_, stage_ + n);
+        if (m_.draft_kind() == DraftKind::Self) token_hist_.insert(token_hist_.end(), stage_, stage_ + n);
         next_ += n;
         if (r.row_tokens) std::copy_n(picks, n, r.row_tokens + first);
         if (last && r.next_token) *r.next_token = picks[head_rows_ - 1];
@@ -902,7 +1020,7 @@ model::Result Session::settle(int keep) {
         }
     }
     next_ = window_pos_ + keep;
-    if (draft_on_) commit_history((int) next_);
+    if (m_.draft_kind() == DraftKind::Self) commit_history((int) next_);
     window_valid_ = false;
     return {};
 }
@@ -931,7 +1049,7 @@ void Session::commit_history(int len) {
 }
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
-    if (!draft_on_) return {};
+    if (m_.draft_kind() != DraftKind::Self) return {};
     if (n < 0 || n > context_ || n != next_ || (n && !tokens)) return fail("invalid restored token history");
     for (int64_t i = 0; i < n; ++i)
         if (tokens[i] < 0 || tokens[i] >= kVocab) return fail("restored token outside the vocabulary");
@@ -983,10 +1101,60 @@ void Session::draft_step() {
                      kDraftBlock, kHidden, kVocab, kDraftDonorK, kEps, stream_);
     layers(p, kDraftCoreStart, kLayers, kDecodeMax, 0, &w);
     head(m_.draft_output(), d_.h + kHidden, kDraftBlock, s_.logits);
-    draft_argmax_prob(s_.logits, kDraftBlock, m_.draft_vocab_size(), d_.result->ids, d_.result->conf,
-                      d_.work, stream_, m_.draft_vocab_ids());
-    if (cudaMemcpyAsync(draft_output_host_, d_.result, sizeof(DraftOutput), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+    draft_result(kDraftBlock, d_.result, d_.work);
+}
+
+void Session::draft_result(int rows, DraftOutput* result, float* work) {
+    draft_argmax_prob(s_.logits, rows, m_.draft_vocab_size(), result->ids, result->conf, work, stream_, m_.draft_vocab_ids());
+    if (cudaMemcpyAsync(draft_output_host_, result, sizeof(DraftOutput), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
         throw std::runtime_error("draft output transfer failed");
+}
+
+void Session::df2_draft_step() {
+    const bk::PdlScope pdl(true, /*first_plain=*/true);
+    const auto& w = m_.dflash2_weights();
+    const auto* ctrl = df2_.ctrl;
+    const auto rope = df2_rope();
+    df2_init_block(m_.weights().embedding, &ctrl->anchor, w.mask_rows, df2_.x, kHidden, kDf2Block, stream_);
+
+    // The host bounds must also describe a valid segment after restore. Replay reads
+    // the anchor from ctrl and derives the exclusive upper bound as anchor + T.
+    bk::GqaWindowSeg gs;
+    gs.pos0 = gs.min_pos = df2_min_pos_;
+    gs.T = kDf2Block;
+    gs.hi = gs.pos0 + gs.T;
+    gs.window = kDf2Window;
+    gs.cap = kDf2RingCap;
+    gs.block = true;
+    gs.pos_dev = &ctrl->pos;
+    gs.causal = false;
+    for (int i = 0; i < kDf2Layers; ++i) {
+        const auto& l = w.layers[i];
+        const auto& ring = df2_.ring[i];
+        wg::norm_pack(df2_.x, l.attn_norm, kEps, kHidden, kDf2Block, s_.act, nullptr, stream_);
+        decode_product(wg::Format::F8, kHidden, {fp8_matrix(l.q, df2_.q), fp8_matrix(l.k, df2_.kb),
+                                               fp8_matrix(l.v, df2_.vb)}, kDf2Block);
+        bk::attn_qk_prepare(df2_.q, df2_.kb, df2_.vb, l.q_norm, l.k_norm, kEps, rope, ctrl->pos3, kDf2Block,
+                            kDf2Heads, kDf2KvHeads, df2_.qo, ring.k, ring.v, 0, stream_, kDf2HeadDim, false,
+                            kDf2RingCap, &ctrl->pos);
+        gs.k_cache = ring.k;
+        gs.v_cache = ring.v;
+        {
+            // At wraparound the first tile's masked prefix can alias this block's KV.
+            // Finish the writes before attention prefetches the tile.
+            const bk::PdlScope attention(true, /*first_plain=*/true);
+            bk::gqa_window_attn_segs(df2_.qo, kDf2Heads, kDf2KvHeads, kDf2HeadDim, &gs, 1, df2_.att_scr,
+                                     kDf2Window + kDf2Block, nullptr, stream_, false, s_.act_bf16());
+        }
+        decode_product(wg::Format::F8, kDf2QWidth, {fp8_matrix(l.o, df2_.x)}, kDf2Block, wg::Epilogue::Add);
+        wg::norm_pack(df2_.x, l.ffn_norm, kEps, kHidden, kDf2Block, s_.act, nullptr, stream_);
+        decode_product(wg::Format::F8, kHidden, {fp8_matrix(l.gate, df2_.gate), fp8_matrix(l.up, df2_.up)}, kDf2Block);
+        bk::swiglu_bf16(df2_.gate, df2_.up, s_.act, kDf2Block, kDf2FF, kDf2FF, stream_);
+        decode_product(wg::Format::F8, kDf2FF, {fp8_matrix(l.down, df2_.x)}, kDf2Block, wg::Epilogue::Add);
+    }
+    wg::norm_pack(df2_.x + kHidden, w.norm, kEps, kHidden, kDf2Drafts, s_.act, nullptr, stream_);
+    decode_product(wg::Format::F8, kHidden, {fp8_matrix(m_.draft_output(), s_.logits)}, kDf2Drafts);
+    draft_result(kDf2Drafts, df2_.result, df2_.argmax_work);
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int) {
@@ -995,14 +1163,28 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int) {
     if (pos != next_ || pos < 0 || pos >= context_) return fail("invalid draft position");
     if (anchor < 0 || anchor >= kVocab) return fail("draft anchor outside the vocabulary");
     // draft_begin accepts the entire preceding prefix even when the caller skipped decode_kept.
-    commit_history((int) pos);
     window_valid_ = false;
-    draft_ctrl_host_->anchor = anchor;
-    draft_ctrl_host_->pos = (int32_t) pos;
-    lookup_hints(*draft_ctrl_host_);
-    if (cudaMemcpyAsync(d_.ctrl, draft_ctrl_host_, sizeof(DraftControl), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-        return fail("draft control upload failed");
-    if (auto r = launch(draft_graph_, [this] { draft_step(); }); !r.ok()) return r;
+    if (dflash2_on_) {
+        auto& ctrl = *df2_ctrl_host_;
+        ctrl.anchor = anchor;
+        ctrl.pos = (int32_t) pos;
+        for (int t = 0; t < kDf2Block; ++t) std::fill_n(ctrl.pos3 + t * 3, 3, ctrl.pos + t);
+        if (cudaMemcpyAsync(df2_.ctrl, df2_ctrl_host_, sizeof(Df2Control), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return fail("dflash2 control upload failed");
+        if (df2_min_pos_ != df2_graph_min_pos_) {
+            draft_graph_ = {};
+            df2_graph_min_pos_ = df2_min_pos_;
+        }
+        if (auto r = launch(draft_graph_, [this] { df2_draft_step(); }); !r.ok()) return r;
+    } else {
+        commit_history((int) pos);
+        draft_ctrl_host_->anchor = anchor;
+        draft_ctrl_host_->pos = (int32_t) pos;
+        lookup_hints(*draft_ctrl_host_);
+        if (cudaMemcpyAsync(d_.ctrl, draft_ctrl_host_, sizeof(DraftControl), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return fail("draft control upload failed");
+        if (auto r = launch(draft_graph_, [this] { draft_step(); }); !r.ok()) return r;
+    }
     draft_pending_ = true;
     if (draft_launch_hook_) (*draft_launch_hook_)();
     return {};
@@ -1015,7 +1197,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     draft_pending_ = false;
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("draft window failed");
     if (max_n < 0 || (max_n && (!ids || !conf))) return fail("invalid draft output");
-    n = std::min(kDraftBlock, max_n);
+    n = std::min({dflash2_on_ ? kDf2Drafts : kDraftBlock, spec_window_ - 1, max_n});
     std::copy_n(draft_output_host_->ids, n, ids);
     std::copy_n(draft_output_host_->conf, n, conf);
     return {};
@@ -1060,7 +1242,12 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (pos < 0 || pos > context_) return fail("invalid recurrent checkpoint position");
-    if (draft_on_) commit_history((int) pos);
+    if (dflash2_on_) {
+        // Checkpoints contain only the target state. No earlier sidecar cells are readable.
+        if (auto r = df2_reset((int) pos); !r.ok()) return r;
+        draft_graph_ = {};
+        df2_graph_min_pos_ = df2_min_pos_;
+    } else if (draft_on_) commit_history((int) pos);
     window_valid_ = false;
     window_T_ = 0;
     next_ = pos;

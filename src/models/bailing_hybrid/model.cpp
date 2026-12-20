@@ -77,10 +77,30 @@ std::string load_draft_vocab(const std::string& option, bool enabled, std::vecto
     return {};
 }
 
-uint64_t model_weight_bytes(const Pack& pack, bool draft_enabled, int vocab) {
+struct DraftPlan {
+    DraftKind kind;
+    int window;
+};
+
+DraftPlan draft_plan(const Pack& pack, const model::LoadRequest& req) {
+    if (pack.has_dflash2) {
+        const int width = req.draft && !req.spec ? kDf2Block : std::clamp(req.spec, 1, kDf2Block);
+        return {width > 1 ? DraftKind::DFlash2 : DraftKind::None, width};
+    }
+    if (pack.has_draft && req.spec >= 2) return {DraftKind::Self, std::min(req.spec, kDecodeMax)};
+    return {DraftKind::None, 1};
+}
+
+uint64_t draft_bytes(const Pack& pack, DraftKind kind) {
+    if (kind == DraftKind::DFlash2) return pack.dflash2_weight_bytes();
+    return kind == DraftKind::Self ? pack.draft_weight_bytes() : 0;
+}
+
+uint64_t model_weight_bytes(const Pack& pack, DraftKind kind, int vocab) {
     uint64_t bytes = pack.weight_bytes() + Model::kMlaSplitBytes;
-    if (!draft_enabled) return bytes;
-    bytes += pack.draft_weight_bytes();
+    if (kind == DraftKind::None) return bytes;
+    // The dense section starts at the next arena boundary after the drafter's scales.
+    bytes += (draft_bytes(pack, kind) + 255) & ~uint64_t(255);
     if (vocab == kVocab) return bytes;
     // At attach, only the last plane (BF16 scales) can end between arena boundaries.
     return ((bytes + 255) & ~uint64_t(255)) + vocab * (kHidden + sizeof(float) + sizeof(int32_t) + sizeof(uint16_t));
@@ -89,15 +109,15 @@ uint64_t model_weight_bytes(const Pack& pack, bool draft_enabled, int vocab) {
 // The dry run and load budget the same arenas, including the optional draft workspace.
 void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
             model::CardMemory& c) {
-    const bool draft_enabled = pack.has_draft && req.spec >= 2;
+    const auto kind = draft_plan(pack, req).kind;
     c.role = "main";
     c.reserve = (uint64_t) reserve(req).mib << 20;
     c.experts = c.experts_full = kRouted;
     c.expert_bytes = kExpertBytes;
-    c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, draft_enabled, draft_vocab)) - kExpertBytes;
+    c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    c.workspace = Session::workspace_bytes(context, draft_enabled);
+    c.workspace = Session::workspace_bytes(context, kind);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
@@ -118,7 +138,7 @@ std::string shortfall(const model::CardMemory& c) {
 
 }  // namespace
 
-uint64_t Model::weight_bytes() const { return model_weight_bytes(pack_, draft_on(), draft_vocab_size()); }
+uint64_t Model::weight_bytes() const { return model_weight_bytes(pack_, draft_kind_, draft_vocab_size()); }
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std::string& draft_vocab) {
     out.context = ask.context ? ask.context : program::kDefaultContext;
@@ -137,13 +157,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std:
     };
     const auto& r = ask.reads->get<Read>([&](Read& read) {
         if (!read.pack.open(ask.req.paths.front(), read.err)) return;
-        const bool draft_enabled = read.pack.has_draft && ask.req.spec >= 2;
+        const auto kind = draft_plan(read.pack, ask.req).kind;
         std::vector<int32_t> ids;
-        read.err = load_draft_vocab(draft_vocab, draft_enabled, ids);
+        read.err = load_draft_vocab(draft_vocab, kind != DraftKind::None, ids);
         if (!read.err.empty()) return;
         if (!ids.empty()) read.vocab = (int) ids.size();
         // Check the directory once for the dry run, without retaining or reading the payload.
-        if (draft_enabled && read.pack.file.find("draft/donor")) {
+        if (kind == DraftKind::Self && read.pack.file.find("draft/donor")) {
             DonorTable donor;
             donor.open(read.pack.file, read.err);
         }
@@ -174,12 +194,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
     const int kv_mode = Session::kv_mode(req.kv);
     fp8_ = kv_mode == kKvModeFp8;
     if (!pack_.open(req.paths.front(), err)) return fail(err);
-    const bool draft_enabled = pack_.has_draft && req.spec >= 2;
-    spec_window_ = draft_enabled ? std::min(req.spec, kDecodeMax) : 1;
-    err = load_draft_vocab(draft_vocab_file_, draft_enabled, draft_ids_host_);
+    const auto plan = draft_plan(pack_, req);
+    draft_kind_ = plan.kind;
+    spec_window_ = plan.window;
+    err = load_draft_vocab(draft_vocab_file_, draft_on(), draft_ids_host_);
     if (!err.empty()) return fail(err);
     output_draft_.rows = (int) draft_ids_host_.size();
-    if (draft_enabled && pack_.file.find("draft/donor") && !donor_table_.open(pack_.file, err)) return fail(err);
+    if (draft_kind_ == DraftKind::Self && pack_.file.find("draft/donor") && !donor_table_.open(pack_.file, err))
+        return fail(err);
 
     int dev = 0;
     size_t free = 0, total = 0;
@@ -201,7 +223,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
         auto* experts = static_cast<uint8_t*>(arena_->alloc(kExpertBytes));
         auto* split = static_cast<uint16_t*>(arena_->alloc(kMlaSplitBytes));
-        auto* draft = draft_enabled ? static_cast<uint8_t*>(arena_->alloc(pack_.draft_weight_bytes())) : nullptr;
+        auto* draft = static_cast<uint8_t*>(arena_->alloc(draft_bytes(pack_, draft_kind_)));
         auto* dense = static_cast<uint8_t*>(arena_->alloc(pack_.weight_bytes()));
         if (!pack_.bind(weights_, dense, err)) return fail(err);
         // Keep the pack's interleaved projections intact. Decode reads contiguous K and V planes.
@@ -219,10 +241,14 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         item.bytes = pack_.dense_bytes;
         item.dev = dense;
         reads.add(item);
-        if (draft_enabled) {
-            if (!pack_.bind_draft(draft_weights_, draft, err)) return fail(err);
-            item.off = pack_.file.find("draft/weights")->offset;
-            item.bytes = pack_.draft_weight_bytes();
+        if (draft_on()) {
+            const bool df2 = draft_kind_ == DraftKind::DFlash2;
+            if (df2) {
+                if (!pack_.bind_dflash2(dflash2_weights_, draft, err)) return fail(err);
+            } else if (!pack_.bind_draft(draft_weights_, draft, err)) return fail(err);
+            const auto* section = pack_.file.find(df2 ? "dflash2/weights" : "draft/weights");
+            item.off = section->offset;
+            item.bytes = section->bytes;
             item.dev = draft;
             reads.add(item);
         }
@@ -289,7 +315,15 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
                 for (int e = 0; e < kExperts; ++e)
                     ptrs[(i - 1) * kExperts + e] = reinterpret_cast<uintptr_t>(l.experts + e * kBlob);
         }
-        if (converted != pack_.scale_count ||
+        size_t expected = pack_.scale_count;
+        if (draft_kind_ == DraftKind::DFlash2) {
+            expected += pack_.dflash2_scale_count;
+            if (!convert(dflash2_weights_.fc)) return fail("missing dflash2 projection scales");
+            for (const auto& l : dflash2_weights_.layers)
+                for (const auto* matrix : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
+                    if (!convert(*matrix)) return fail("missing dflash2 layer scales");
+        }
+        if (converted != expected ||
             cudaMemcpy(weights_.layers[1].expert_ptrs, ptrs.data(), sizeof(ptrs), cudaMemcpyHostToDevice) != cudaSuccess ||
             cudaStreamSynchronize(nullptr) != cudaSuccess || cudaGetLastError() != cudaSuccess)
             return fail("cannot prepare FP8 scales, MLA projections and expert pointers");

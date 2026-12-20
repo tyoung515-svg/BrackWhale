@@ -18,10 +18,11 @@ namespace basalt::models::bailing_hybrid {
 class Session final : public model::ModelSession {
 public:
     Session(const Model& m, int kv_mode)
-        : m_(m), context_((int) m.context()), kv_mode_(kv_mode), draft_on_(m.draft_on()), spec_window_(m.spec_window()) {}
+        : m_(m), context_((int) m.context()), kv_mode_(kv_mode), draft_on_(m.draft_on()),
+          dflash2_on_(m.draft_kind() == DraftKind::DFlash2), spec_window_(m.spec_window()) {}
     ~Session() override;
     model::Result init();
-    static size_t workspace_bytes(int context, bool draft_on);
+    static size_t workspace_bytes(int context, DraftKind kind);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;
@@ -81,7 +82,7 @@ private:
         float *logits, *lp;
         int32_t *pick, *tokens, *position;
 
-        size_t layout(int context, bool draft_on, core::DeviceArena* arena);
+        size_t layout(int context, DraftKind kind, core::DeviceArena* arena);
     } s_{};
 
     struct DraftControl {
@@ -94,6 +95,24 @@ private:
         int32_t ids[kDraftBlock];
         float conf[kDraftBlock];
     };
+    struct Df2Control {
+        int32_t anchor, pos;
+        int32_t pos3[kDf2Block * 3];
+    };
+    struct Df2Scratch {
+        static constexpr size_t kPlane = kDf2RingCap * kDf2KvWidth;
+        static constexpr size_t kRingValues = 2 * kDf2Layers * kPlane;
+        struct Ring {
+            uint16_t *k, *v;
+        };
+        Ring ring[kDf2Layers];
+        uint16_t *kv, *taps_bf16;
+        int32_t* commit_pos3;
+        float *ctx, *kb, *vb;  // reuse target scratch once all taps are captured
+        float *x, *q, *qo, *gate, *up, *att_scr, *argmax_work;
+        Df2Control* ctrl;
+        DraftOutput* result;
+    } df2_{};
     struct DraftScratch {
         float* state_snap;
         KdaReplay* kda_replay;
@@ -101,7 +120,7 @@ private:
         DraftControl* ctrl;
         DraftOutput* result;
         float* route_weights;
-        size_t layout(core::DeviceArena* arena);
+        size_t layout(core::DeviceArena* arena, Df2Scratch* df2);
     } d_{};
 
     // Layer kernels share the packed activation and expert plan on the session stream.
@@ -126,6 +145,11 @@ private:
     void experts(const Pass& p, const Layer& w, int rows, int skip);
     void head(const Fp8Matrix& output, const float* h, int rows, float* logits);
     void draft_step();
+    void draft_result(int rows, DraftOutput* result, float* work);
+    model::Result df2_reset(int pos);
+    void df2_commit_prompt(int rows, int pos);
+    void df2_commit_decode(int rows);
+    void df2_draft_step();
     void lora(const LoraPair& pair, const float* x, float* y, int in, int out);
     void prompt_pack(const float* input, int rows, int k);
     void prompt_project(const Fp8Matrix& w, float* out, int rows);
@@ -137,7 +161,7 @@ private:
 
     const Model& m_;
     const int context_, kv_mode_;
-    const bool draft_on_;
+    const bool draft_on_, dflash2_on_;
     const int spec_window_;
     int64_t next_ = 0;
     cudaStream_t stream_ = nullptr;
@@ -157,6 +181,8 @@ private:
 
     const std::function<void()>* draft_launch_hook_ = nullptr;
     DraftControl* draft_ctrl_host_ = nullptr;
+    Df2Control* df2_ctrl_host_ = nullptr;
+    int df2_min_pos_ = 0, df2_graph_min_pos_ = 0;
     DraftOutput* draft_output_host_ = nullptr;
     bool draft_pending_ = false, window_valid_ = false;
     int window_pos_ = 0, window_T_ = 0, committed_len_ = 0;

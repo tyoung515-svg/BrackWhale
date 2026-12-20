@@ -13,6 +13,13 @@ inline constexpr int kHeads = 16, kDim = 128, kInner = kHeads * kDim;
 inline constexpr int kQuery = 256, kRank = 512, kRope = 64, kCache = kRank + kRope;
 inline constexpr int kDraftBlock = 8, kDraftCoreStart = 4, kDraftRank = 64, kDraftDonorK = 16;
 inline constexpr int kDecodeMax = 1 + kDraftBlock;  // clean anchor followed by masked slots
+inline constexpr int kDf2Layers = 5, kDf2Heads = 12, kDf2KvHeads = 4, kDf2HeadDim = 128;
+inline constexpr int kDf2QWidth = kDf2Heads * kDf2HeadDim, kDf2KvWidth = kDf2KvHeads * kDf2HeadDim;
+inline constexpr int kDf2FF = 3072, kDf2Block = 8, kDf2Drafts = kDf2Block - 1;
+inline constexpr int kDf2Taps = 4, kDf2TapWidth = kDf2Taps * kHidden;
+inline constexpr int kDf2TapLayers[kDf2Taps] = {3, 9, 15, 23};
+inline constexpr int kDf2Window = 2048, kDf2RingCap = 2080;
+inline constexpr float kDf2Theta = 10000.f;
 inline constexpr int kDense = 4608, kFF = 512, kExperts = 128, kTop = 8;
 inline constexpr int kGroups = 8, kTopGroups = 4, kRouted = (kLayers - 1) * kExperts;
 inline constexpr float kRouteScale = 2.5f, kTheta = 6000000.f, kEps = 1e-6f;
