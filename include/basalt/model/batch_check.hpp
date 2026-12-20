@@ -25,7 +25,7 @@ struct BatchCheck {
 
 /// Sessions ss[0..n) (n >= 2) of one batching model each read `prompt` from a different start (session i skips its first
 /// i * 7 tokens). A window's bits can depend on the session's history (a drafter's or a recurrent layer's state moves with
-/// every window), so a window is only compared with one that followed the same windows: each session's windows (1, 2 or 3
+/// every window), so a window is only compared with one that followed the same windows: each session's windows (up to max_window(), 1, 2 or 3
 /// rows: its last token and drafts that are mostly rejected, fixed by the session's own window index) run alone from a fresh
 /// start (the prompt read again from position 0), twice (the two runs must agree, else the session is not repeatable and
 /// `unstable` counts it), and then all sessions start fresh and the same windows run in company, in several compositions

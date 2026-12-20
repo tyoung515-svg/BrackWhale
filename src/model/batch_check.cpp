@@ -65,7 +65,8 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     // A session's state moves with every window it runs (history a drafter or a recurrent layer keeps), so a window can only
     // be compared with one that had the same history: each session's windows are fixed by its own index, run alone from a
     // fresh start (a prompt read from position 0, as a request starts) and then again in company from a fresh start.
-    const auto rows_of = [&](int i, int k) { return 1 + (k + i) % 3; };
+    // A plain decoder can batch many slots but cannot reject draft rows.
+    const auto rows_of = [&](int i, int k) { return std::min(ss[i]->max_window(), 1 + (k + i) % 3); };
     std::vector<std::vector<int>> orders;   // which sessions batch, the leader first
     std::vector<int> all((size_t) n);
     for (int i = 0; i < n; ++i) all[(size_t) i] = i;

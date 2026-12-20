@@ -24,7 +24,7 @@ void check(bool ok, const char* what) {
 // overwrite: a split pipeline's stage 1 reads the card-1 hand-off buffer when its rows are kept, so a stage 0 that runs
 // beside it (the overlapped pass) has already overwritten the buffer, and the stage 1 rows differ. The staged pass, with
 // no stage 0 in between, reads its own values and stays bitwise the company pass.
-enum class Mode { Sound, LateCommit, LateAfterBatch, Overwrite };
+enum class Mode { Sound, OneRow, LateCommit, LateAfterBatch, Overwrite };
 
 constexpr int kVocab = 32;
 constexpr int kCap = 4;
@@ -48,6 +48,7 @@ class Fake : public ModelSession {
 public:
     Fake(Engine& e, int id) : e_(e), id_(id) {}
 
+    int max_window() const override { return e_.mode == Mode::OneRow ? 1 : 3; }
     int batch_rows() const override { return kCap; }
     bool split_pipeline_capable() const override { return true; }
     bool split_pipeline_overlap_check() const override { return true; }
@@ -85,6 +86,7 @@ public:
     }
 
     Result decode_window(const DecodeRequest& r) override {
+        if (r.n_tokens > max_window()) return {Status::Error, "too many rows"};
         apply_pending();
         e_.last_batch = false;
         compute(r);
@@ -175,6 +177,11 @@ bool contains(const std::string& s, const char* what) { return s.find(what) != s
 }  // namespace
 
 int main() {
+    {
+        BatchCheck out;
+        const Result r = run(Mode::OneRow, out);
+        check(r.ok() && out.compared > 0 && !out.failed(), "one row per slot: check batches without forcing drafts");
+    }
     {
         BatchCheck out;
         const Result r = run(Mode::Sound, out);
