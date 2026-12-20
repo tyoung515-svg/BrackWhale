@@ -383,6 +383,18 @@ def bf16_round(x: np.ndarray) -> np.ndarray:
     return (y.view(np.uint32) >> 16).astype("<u2")
 
 
+def ubtree_factors(source, wi, wo):
+    """BF16 token table from a BF16 embedding view and two float32 factorizer matrices."""
+    V, R = len(source), len(wo)
+    factors = np.empty((V, R), dtype="<u2")
+    for start in range(0, V, 1024):
+        x = S._bf16_to_f32(np.asarray(source[start:start + 1024]))
+        h = S._bf16_to_f32(bf16_round(x @ wi.T))
+        h = S._bf16_to_f32(bf16_round(h / (1 + np.exp(-h))))
+        factors[start:start + len(x)] = bf16_round(h @ wo.T)
+    return factors
+
+
 def fp4q_bf16(u: np.ndarray, x: np.ndarray, gs: np.float32):
     """`fp4q_rows` on BF16 bits `u` and their float32 values `x` [rows, K]: on the GPU when built, else on the CPU."""
     rows, K = x.shape
@@ -750,12 +762,7 @@ class Drafter:
             wi, wo = read(prefix + "input_projection.weight"), read(prefix + "output_projection.weight")
             if wi.ndim != 2 or wi.shape[1] != H or wo.shape != (R, wi.shape[0]):
                 raise S.ConvertError(f"{self.dir}: invalid UBTree {role} factorizer shape")
-            factors = np.empty((V, R), dtype="<u2")
-            for start in range(0, V, 1024):
-                x = S._bf16_to_f32(np.asarray(source[start:start + 1024]))
-                h = S._bf16_to_f32(bf16_round(x @ wi.T))
-                h = S._bf16_to_f32(bf16_round(h / (1 + np.exp(-h))))
-                factors[start:start + len(x)] = bf16_round(h @ wo.T)
+            factors = ubtree_factors(source, wi, wo)
             self.generated[f"dflash.selector.{short}"] = ("BF16", [R, V], factors.tobytes())
         for src, dst in (("unary", "unary"), ("correction", "corr")):
             x = read(f"ubtree_selector.depth_conditioner.{src}_log_scale")
