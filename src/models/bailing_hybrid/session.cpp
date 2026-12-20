@@ -382,12 +382,15 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2, 
     return take.bytes;
 }
 
-size_t Session::workspace_bytes(int context, DraftKind kind, const Df2Geometry& g, int selector_vocab, int slots) {
-    const size_t bytes = core::cuda_malloc_bytes(Scratch{}.layout(context, kind, g, slots, nullptr));
-    if (kind == DraftKind::None) return bytes;
+size_t Session::target_workspace_bytes(int context, DraftKind kind, const Df2Geometry& g, int slots) {
+    return core::cuda_malloc_bytes(Scratch{}.layout(context, kind, g, slots, nullptr));
+}
+
+size_t Session::draft_workspace_bytes(DraftKind kind, const Df2Geometry& g, int selector_vocab) {
+    if (kind == DraftKind::None) return 0;
     Df2Scratch df2{};
     const size_t draft = DraftScratch{}.layout(nullptr, kind == DraftKind::DFlash2 ? &df2 : nullptr, g, selector_vocab);
-    return bytes + core::cuda_malloc_bytes(draft);
+    return core::cuda_malloc_bytes(draft);
 }
 
 model::Result Session::init(const Session* first, int slot) {
@@ -438,7 +441,7 @@ model::Result Session::init(const Session* first, int slot) {
         if (draft_on_) {
             auto* df2 = dflash2_on_ ? &df2_ : nullptr;
             const int selector_vocab = m_.dflash2_weights().has_selector ? m_.draft_vocab_size() : 0;
-            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr, df2, g_, selector_vocab));
+            const size_t draft_bytes = draft_workspace_bytes(m_.draft_kind(), g_, selector_vocab);
             draft_arena_ = std::make_unique<core::DeviceArena>(draft_bytes, m_.device());
             d_.layout(draft_arena_.get(), df2, g_, selector_vocab);
             if (cudaMemsetAsync(slot_.state, 0, recurrent_bytes(), stream_) != cudaSuccess)
@@ -451,7 +454,7 @@ model::Result Session::init(const Session* first, int slot) {
             s_ = first->s_;
             s_.logits += slot * (kWindow + 1) * kVocab;
         } else {
-            const size_t bytes = core::cuda_malloc_bytes(s_.layout(context_, m_.draft_kind(), g_, m_.slots(), nullptr));
+            const size_t bytes = target_workspace_bytes(context_, m_.draft_kind(), g_, m_.slots());
             work_ = std::make_shared<core::DeviceArena>(bytes, m_.device());
             s_.layout(context_, m_.draft_kind(), g_, m_.slots(), work_.get());
         }

@@ -23,8 +23,9 @@ public:
           df2_dump_(dflash2_on_ && g_.ubtree() ? dump : "") {}
     ~Session() override;
     model::Result init(const Session* first, int slot);
-    // selector_vocab is the draft head's row count, or zero without the selector.
-    static size_t workspace_bytes(int context, DraftKind kind, const Df2Geometry& g, int selector_vocab, int slots);
+    static size_t target_workspace_bytes(int context, DraftKind kind, const Df2Geometry& g, int slots);
+    // Includes the draft ring. selector_vocab is zero without a selector.
+    static size_t draft_workspace_bytes(DraftKind kind, const Df2Geometry& g, int selector_vocab);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;

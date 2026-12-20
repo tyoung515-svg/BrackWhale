@@ -4,6 +4,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/memory_plan.hpp"
 
 #include <utility>
 
@@ -60,6 +61,10 @@ private:
     model::BatchShared batch_;
     bool fp8_ = false, capture_;
 };
+
+// Device-independent admission given the pool page size and the target arena size.
+std::string plan_card(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
+                      uint64_t granule, size_t target_workspace, model::CardMemory& card);
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std::string& draft_vocab);
 

@@ -14,10 +14,12 @@ target_link_libraries(model_bailing_hybrid PUBLIC model tokenizer engine_session
   fp8_tma prefill_fp4 cublas_library core ${_gpu_runtime_target} warnings)
 
 if(BUILD_TESTING)
-  add_executable(bailing_hybrid_adapter_test tests/models/bailing_hybrid/adapter_test.cpp)
-  target_include_directories(bailing_hybrid_adapter_test PRIVATE ${_gpu_include_directories})
-  target_link_libraries(bailing_hybrid_adapter_test PRIVATE model_bailing_hybrid model_file grammar)
-  basalt_cpu_test(NAME bailing_hybrid_adapter COMMAND bailing_hybrid_adapter_test)
+  foreach(check IN ITEMS adapter admission)
+    add_executable(bailing_hybrid_${check}_test tests/models/bailing_hybrid/${check}_test.cpp)
+    target_include_directories(bailing_hybrid_${check}_test PRIVATE ${_gpu_include_directories})
+    target_link_libraries(bailing_hybrid_${check}_test PRIVATE model_bailing_hybrid model_file grammar)
+    basalt_cpu_test(NAME bailing_hybrid_${check} COMMAND bailing_hybrid_${check}_test)
+  endforeach()
 
   add_executable(bailing_hybrid_slots_test tests/models/bailing_hybrid/slots_test.cpp)
   target_include_directories(bailing_hybrid_slots_test PRIVATE ${_gpu_include_directories})

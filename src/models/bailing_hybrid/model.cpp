@@ -22,6 +22,7 @@ namespace basalt::models::bailing_hybrid {
 namespace {
 
 constexpr char kLog[] = "basalt bailing_hybrid";
+constexpr uint64_t kRuntimeBytes = 512ull << 20;   // graphs, lazy kernel loads and sampler
 
 model::Result fail(const std::string& why) { return {model::Status::Error, "bailing_hybrid: " + why}; }
 
@@ -118,27 +119,14 @@ core::KvFloorShape pool_shape(int slots, int context, int mode, uint64_t granule
     }}};
 }
 
-// The dry run and load budget the same arenas, including the optional draft workspace.
-void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
-            model::CardMemory& c) {
+// Query device-dependent sizes only on the real plan and load paths.
+std::string budget(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
+                   model::CardMemory& c) {
     const auto plan = draft_plan(pack, req);
-    const auto kind = plan.kind;
-    c.role = "main";
-    c.reserve = (uint64_t) reserve(req).mib << 20;
-    c.experts = c.experts_full = kRouted;
-    c.expert_bytes = kExpertBytes;
-    c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
-    c.kv_per_token = Session::kv_per_token(kv_mode);
-    c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    if (req.sessions > 1) {
-        const auto granule = core::vmm::supported() ? core::vmm::granularity() : 0;
-        const auto shape = pool_shape(req.sessions, context, kv_mode, granule);
-        c.kv_full = shape.plan.bytes(core::kKvFloorFull);
-        c.kv = granule ? std::max(shape.plan.conv(context), shape.plan.bytes(req.kv_floor)) : c.kv_full;
-    }
-    c.workspace = Session::workspace_bytes(context, kind, pack.df2.runtime(context, plan.window),
-                                           pack.dflash2_has_selector ? draft_vocab : 0, req.sessions);
-    c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
+    const auto g = pack.df2.runtime(context, plan.window);
+    const auto target = Session::target_workspace_bytes(context, plan.kind, g, req.sessions);
+    const auto granule = req.sessions > 1 && core::vmm::supported() ? core::vmm::granularity() : 0;
+    return plan_card(pack, req, context, kv_mode, draft_vocab, granule, target, c);
 }
 
 std::string check_request(const model::LoadRequest& req, int64_t ctx, const std::string& kv) {
@@ -150,14 +138,32 @@ std::string check_request(const model::LoadRequest& req, int64_t ctx, const std:
     return {};
 }
 
-std::string shortfall(const model::CardMemory& c) {
+}  // namespace
+
+std::string plan_card(const Pack& pack, const model::LoadRequest& req, int context, int kv_mode, int draft_vocab,
+                      uint64_t granule, size_t target_workspace, model::CardMemory& c) {
+    const auto plan = draft_plan(pack, req);
+    const auto kind = plan.kind;
+    c.role = "main";
+    c.reserve = (uint64_t) reserve(req).mib << 20;
+    c.experts = c.experts_full = kRouted;
+    c.expert_bytes = kExpertBytes;
+    c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
+    c.kv_per_token = Session::kv_per_token(kv_mode);
+    c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
+    if (req.sessions > 1) {
+        const auto shape = pool_shape(req.sessions, context, kv_mode, granule);
+        c.kv_full = shape.plan.bytes(core::kKvFloorFull);
+        c.kv = granule ? std::max(shape.plan.conv(context), shape.plan.bytes(req.kv_floor)) : c.kv_full;
+    }
+    c.workspace = target_workspace + Session::draft_workspace_bytes(kind, pack.df2.runtime(context, plan.window),
+                                                                   pack.dflash2_has_selector ? draft_vocab : 0);
+    c.runtime = kRuntimeBytes;
     const auto need = c.used() + c.reserve;
     if (need <= c.free) return {};
     return "all weights, experts, cache and workspace require " + std::to_string(need) +
            " bytes including reserve, " + std::to_string(c.free) + " free";
 }
-
-}  // namespace
 
 uint64_t Model::weight_bytes() const { return model_weight_bytes(pack_, draft_kind_, draft_vocab_size()); }
 
@@ -200,10 +206,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out, const std:
     c.total = room.total;
     c.free = room.free;
     c.reclaimed = room.reclaimed;
-    budget(r.pack, ask.req, (int) out.context, Session::kv_mode(out.kv), r.vocab, c);
+    out.why = budget(r.pack, ask.req, (int) out.context, Session::kv_mode(out.kv), r.vocab, c);
     out.experts_total = c.experts;
     out.experts_total_bytes = c.expert_bytes;
-    out.why = shortfall(c);
 }
 
 model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -233,7 +238,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         return fail("cannot query device memory");
     model::CardMemory c;
     c.free = free;
-    budget(pack_, req, context_, kv_mode, draft_vocab_size(), c);
+    err = budget(pack_, req, context_, kv_mode, draft_vocab_size(), c);
     program::log_vram_reserve(kLog, reserve(req));
     log::info(kLog, "weight_bytes=%llu expert_bytes=%llu kv_bytes=%llu workspace_bytes=%llu runtime_bytes=%llu "
                     "host_weight_bytes=0 host_embedding_bytes=0 spill_bytes=0",
@@ -247,7 +252,7 @@ model::Result Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
         log::info(kLog, "dflash2_version=%d block=%d window=%d ring=%d selector_top_k=%d",
                   g.version, g.block, g.window, g.capacity(), pack_.dflash2_has_selector ? g.top_k : 0);
     }
-    if (err = shortfall(c); !err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
+    if (!err.empty()) return {model::Status::Refused, "bailing_hybrid: " + err};
     try {
         arena_ = std::make_unique<core::DeviceArena>(kExpertBytes + weight_bytes(), dev);
         auto* experts = static_cast<uint8_t*>(arena_->alloc(kExpertBytes));
@@ -372,9 +377,7 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
     if (slots_ > 1 && core::vmm::supported()) {
         size_t free = 0, total = 0;
         if (core::gpu_mem_info(&free, &total) != cudaSuccess) return fail("cannot size the KV pool");
-        model::CardMemory c;
-        budget(pack_, req, context_, mode, draft_vocab_size(), c);
-        const auto keep = c.reserve + c.runtime;
+        const auto keep = ((uint64_t) reserve(req).mib << 20) + kRuntimeBytes;
         const uint64_t room = free > keep ? free - keep : 0;
         const auto shape = pool_shape(slots_, context_, mode, core::vmm::granularity());
         std::string err = core::kv_pool_context_refusal("", shape.plan, room);
