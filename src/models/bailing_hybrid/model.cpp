@@ -117,7 +117,7 @@ void budget(const Pack& pack, const model::LoadRequest& req, int context, int kv
     c.weights = core::cuda_malloc_bytes(kExpertBytes + model_weight_bytes(pack, kind, draft_vocab)) - kExpertBytes;
     c.kv_per_token = Session::kv_per_token(kv_mode);
     c.kv = c.kv_full = core::cuda_malloc_bytes(Session::recurrent_bytes() + c.kv_per_token * context);
-    c.workspace = Session::workspace_bytes(context, kind);
+    c.workspace = Session::workspace_bytes(context, kind, pack.dflash2_has_selector ? draft_vocab : 0);
     c.runtime = 512ull << 20;   // graphs, lazy kernel loads and sampler
 }
 
@@ -322,6 +322,8 @@ model::Result Model::attach(const model::LoadRequest& req, std::vector<std::uniq
             for (const auto& l : dflash2_weights_.layers)
                 for (const auto* matrix : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
                     if (!convert(*matrix)) return fail("missing dflash2 layer scales");
+            if (dflash2_weights_.has_selector && !convert(dflash2_weights_.sel_h))
+                return fail("missing dflash2 selector scales");
         }
         if (converted != expected ||
             cudaMemcpy(weights_.layers[1].expert_ptrs, ptrs.data(), sizeof(ptrs), cudaMemcpyHostToDevice) != cudaSuccess ||

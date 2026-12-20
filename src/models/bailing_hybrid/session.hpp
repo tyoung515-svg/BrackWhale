@@ -22,7 +22,8 @@ public:
           dflash2_on_(m.draft_kind() == DraftKind::DFlash2), spec_window_(m.spec_window()) {}
     ~Session() override;
     model::Result init();
-    static size_t workspace_bytes(int context, DraftKind kind);
+    // selector_vocab is the draft head's row count, or zero without the selector.
+    static size_t workspace_bytes(int context, DraftKind kind, int selector_vocab);
     static constexpr size_t recurrent_bytes() { return (kInner * kDim + 9 * kInner) * kKdaLayers * sizeof(float); }
     static constexpr int kv_mode(std::string_view kv) {
         if (kv.empty() || kv == "fp16") return kKvModeFp16;
@@ -110,6 +111,8 @@ private:
         int32_t* commit_pos3;
         float *ctx, *kb, *vb;  // reuse target scratch once all taps are captured
         float *x, *q, *qo, *gate, *up, *att_scr, *argmax_work;
+        float *sel_h, *lp, *lp_scr, *sel_pairs;
+        int32_t* dummy_picks;
         Df2Control* ctrl;
         DraftOutput* result;
     } df2_{};
@@ -120,7 +123,7 @@ private:
         DraftControl* ctrl;
         DraftOutput* result;
         float* route_weights;
-        size_t layout(core::DeviceArena* arena, Df2Scratch* df2);
+        size_t layout(core::DeviceArena* arena, Df2Scratch* df2, int selector_vocab);
     } d_{};
 
     // Layer kernels share the packed activation and expert plan on the session stream.
@@ -146,6 +149,7 @@ private:
     void head(const Fp8Matrix& output, const float* h, int rows, float* logits);
     void draft_step();
     void draft_result(int rows, DraftOutput* result, float* work);
+    void copy_draft_result(const DraftOutput* result);
     model::Result df2_reset(int pos);
     void df2_commit_prompt(int rows, int pos);
     void df2_commit_decode(int rows);

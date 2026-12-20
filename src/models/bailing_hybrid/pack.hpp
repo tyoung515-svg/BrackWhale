@@ -73,6 +73,9 @@ struct Df2Weights {
     Fp8Matrix fc;
     const float *hidden_norm = nullptr, *norm = nullptr, *mask_rows = nullptr;
     std::array<Df2Layer, kDf2Layers> layers;
+    bool has_selector = false;
+    Fp8Matrix sel_h;
+    const uint16_t *pred = nullptr, *succ = nullptr;
 };
 
 class DonorTable {
@@ -97,7 +100,7 @@ struct Pack {
     model::ModelDesc desc;
     uint64_t dense_bytes = 0, scale_count = 0;
     uint64_t dflash2_scale_count = 0;
-    bool has_draft = false, has_dflash2 = false;
+    bool has_draft = false, has_dflash2 = false, dflash2_has_selector = false;
 
     // The GGUF section stays in file order. BF16 scales follow it, then the expert pointer tables.
     uint64_t weight_bytes() const { return dense_bytes + scale_count * 2 + kRouted * sizeof(unsigned long long); }

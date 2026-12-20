@@ -52,6 +52,7 @@ constexpr int kWork = std::max({kKdaWork, kMlaWork, 2 * kDense, 2 * kTop * kHidd
 constexpr int kDraftMlaWork = kMlaInputs + kHeads * kRank + kCache + 4 * kInner;
 static_assert(kDecodeMax <= wg::kRows && kDecodeMax * kTop <= bk::kPlanMaxPairs);
 static_assert(kDf2Block <= kDecodeMax && kDf2Drafts <= kDraftBlock && kDf2FF <= kDense);
+static_assert(kDf2TopK <= bk::kLogprobMaxTop && kDf2SelRank % 32 == 0 && kDf2SelRank <= 1024);
 // Rejected rows and the next anchor block cannot overwrite any live prefix cell.
 static_assert(kDf2RingCap >= kDf2Window - 1 + kDecodeMax);
 
@@ -120,6 +121,7 @@ wg::Workspace window_workspace(DraftKind kind) {
         need(wg::Format::F8, kDf2QWidth, {kHidden}, wg::Epilogue::Add);
         need(wg::Format::F8, kHidden, {kDf2FF, kDf2FF});
         need(wg::Format::F8, kDf2FF, {kHidden}, wg::Epilogue::Add);
+        need(wg::Format::F8, kHidden, {kDf2SelRank});
     }
     need(wg::Format::Bf16, kQuery, {kQWidth});
     need(wg::Format::Bf16, kInner, {kHidden}, wg::Epilogue::Add);
@@ -306,7 +308,7 @@ size_t Session::Scratch::layout(int context, DraftKind kind, core::DeviceArena* 
     return take.bytes;
 }
 
-size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2) {
+size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2, int selector_vocab) {
     ArenaLayout take{arena};
     // Both drafters verify through the target and can keep just a prefix.
     take(state_snap, recurrent_bytes() / sizeof(float));
@@ -327,7 +329,15 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2) 
         take(df2->gate, kDf2Block * kDf2FF);
         take(df2->up, kDf2Block * kDf2FF);
         take(df2->att_scr, bk::gqa_decode_scratch_floats(kDf2Window + kDf2Block, kDf2Block, kDf2Heads, kDf2HeadDim));
-        take(df2->argmax_work, kDf2Drafts * 96);
+        if (selector_vocab) {
+            take(df2->sel_h, kDf2Drafts * kDf2SelRank);
+            take(df2->lp, kDf2Drafts * bk::kLogprobStride);
+            take(df2->lp_scr, bk::row_logprobs_scratch_floats(kDf2Drafts, selector_vocab));
+            take(df2->sel_pairs, bk::candidate_path_pair_floats(kDf2Drafts, kDf2TopK));
+            take(df2->dummy_picks, kDf2Drafts);
+        } else {
+            take(df2->argmax_work, kDf2Drafts * 96);
+        }
         take(df2->ctrl, 1);
         take(df2->result, 1);
         return take.bytes;
@@ -344,11 +354,12 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2) 
     return take.bytes;
 }
 
-size_t Session::workspace_bytes(int context, DraftKind kind) {
+size_t Session::workspace_bytes(int context, DraftKind kind, int selector_vocab) {
     const size_t bytes = core::cuda_malloc_bytes(Scratch{}.layout(context, kind, nullptr));
     if (kind == DraftKind::None) return bytes;
     Df2Scratch df2{};
-    return bytes + core::cuda_malloc_bytes(DraftScratch{}.layout(nullptr, kind == DraftKind::DFlash2 ? &df2 : nullptr));
+    const size_t draft = DraftScratch{}.layout(nullptr, kind == DraftKind::DFlash2 ? &df2 : nullptr, selector_vocab);
+    return bytes + core::cuda_malloc_bytes(draft);
 }
 
 model::Result Session::init() {
@@ -376,9 +387,10 @@ model::Result Session::init() {
         const size_t bytes = core::cuda_malloc_bytes(s_.layout(context_, m_.draft_kind(), nullptr));
         if (draft_on_) {
             auto* df2 = dflash2_on_ ? &df2_ : nullptr;
-            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr, df2));
+            const int selector_vocab = m_.dflash2_weights().has_selector ? m_.draft_vocab_size() : 0;
+            const size_t draft_bytes = core::cuda_malloc_bytes(d_.layout(nullptr, df2, selector_vocab));
             draft_arena_ = std::make_unique<core::DeviceArena>(draft_bytes, m_.device());
-            d_.layout(draft_arena_.get(), df2);
+            d_.layout(draft_arena_.get(), df2, selector_vocab);
             if (cudaMemsetAsync(state_, 0, recurrent_bytes(), stream_) != cudaSuccess)
                 return fail("cannot initialize the draft anchor state");
         }
@@ -391,6 +403,10 @@ model::Result Session::init() {
             df2_.vb = s_.work;
             if (cudaMemsetAsync(df2_.result, 0, sizeof(DraftOutput), stream_) != cudaSuccess)
                 return fail("cannot initialize draft output");
+            // row_logprobs reads a pick per row even when only the top candidates are used.
+            if (df2_.dummy_picks &&
+                cudaMemsetAsync(df2_.dummy_picks, 0, kDf2Drafts * sizeof(int32_t), stream_) != cudaSuccess)
+                return fail("cannot initialize dflash2 selector picks");
         }
         if (s_.ws.tickets_n && cudaMemsetAsync(s_.ws.tickets, 0, s_.ws.tickets_n * sizeof(int32_t), stream_) != cudaSuccess)
             return fail("cannot clear split-K tickets");
@@ -1106,6 +1122,10 @@ void Session::draft_step() {
 
 void Session::draft_result(int rows, DraftOutput* result, float* work) {
     draft_argmax_prob(s_.logits, rows, m_.draft_vocab_size(), result->ids, result->conf, work, stream_, m_.draft_vocab_ids());
+    copy_draft_result(result);
+}
+
+void Session::copy_draft_result(const DraftOutput* result) {
     if (cudaMemcpyAsync(draft_output_host_, result, sizeof(DraftOutput), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
         throw std::runtime_error("draft output transfer failed");
 }
@@ -1154,7 +1174,20 @@ void Session::df2_draft_step() {
     }
     wg::norm_pack(df2_.x + kHidden, w.norm, kEps, kHidden, kDf2Drafts, s_.act, nullptr, stream_);
     decode_product(wg::Format::F8, kHidden, {fp8_matrix(m_.draft_output(), s_.logits)}, kDf2Drafts);
-    draft_result(kDf2Drafts, df2_.result, df2_.argmax_work);
+    if (!w.has_selector) {
+        draft_result(kDf2Drafts, df2_.result, df2_.argmax_work);
+        return;
+    }
+    // Both projections read the same normalized mask rows from s_.act.
+    decode_product(wg::Format::F8, kHidden, {fp8_matrix(w.sel_h, df2_.sel_h)}, kDf2Drafts);
+    bk::row_logprobs(s_.logits, kDf2Drafts, m_.draft_vocab_size(), df2_.dummy_picks, kDf2TopK, df2_.lp,
+                     df2_.lp_scr, stream_);
+    if (const auto* vocab_ids = m_.draft_vocab_ids())
+        df2_remap_lp_ids(df2_.lp, kDf2Drafts, kDf2TopK, vocab_ids, stream_);
+    bk::candidate_path(df2_.lp, bk::kLogprobStride, kDf2TopK, df2_.sel_h, w.pred, w.succ, kDf2SelRank,
+                       &ctrl->anchor, kDf2Drafts, df2_.result->ids, df2_.result->conf, bk::CandidateDraw{},
+                       stream_, nullptr, nullptr, df2_.sel_pairs);
+    copy_draft_result(df2_.result);
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int) {

@@ -1,6 +1,7 @@
 #include "models/bailing_hybrid/kernels/dflash2.hpp"
 #include "models/bailing_hybrid/meta.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
@@ -47,6 +48,18 @@ __global__ void init_block_kernel(const uint16_t* embedding, const int32_t* anch
     init_block(embedding, anchor, masks, x, hidden, blockIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
+__device__ void remap_lp_id(float* lp_rows, const int32_t* vocab_ids, int row, int j) {
+    float& id = lp_rows[row * bk::kLogprobStride + 2 + 2 * j];
+    const int32_t col = __float_as_int(id);
+    if (col >= 0) id = __int_as_float(vocab_ids[col]);
+}
+
+__global__ void remap_lp_ids_kernel(float* lp_rows, const int32_t* vocab_ids) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
+    remap_lp_id(lp_rows, vocab_ids, blockIdx.x, threadIdx.x);
+}
+
 }  // namespace
 
 void df2_capture_tap_bf16(const float* h, uint16_t* taps_bf16, int rows, int slot, cudaStream_t s) {
@@ -66,6 +79,11 @@ void df2_init_block(const uint16_t* embedding, const int32_t* anchor_dev, const 
     if (block <= 0 || hidden <= 0) return;
     bk::launch_pdl(init_block_kernel, dim3((hidden + kThreads - 1) / kThreads, block), dim3(kThreads), 0, s,
                    embedding, anchor_dev, mask_rows, x_out, hidden);
+}
+
+void df2_remap_lp_ids(float* lp_rows, int rows, int top, const int32_t* vocab_ids, cudaStream_t s) {
+    if (!vocab_ids || rows <= 0 || top <= 0 || top > bk::kLogprobMaxTop) return;
+    bk::launch_pdl(remap_lp_ids_kernel, dim3(rows), dim3(top), 0, s, lp_rows, vocab_ids);
 }
 
 }  // namespace basalt::models::bailing_hybrid

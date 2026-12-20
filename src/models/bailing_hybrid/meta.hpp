@@ -16,6 +16,7 @@ inline constexpr int kDecodeMax = 1 + kDraftBlock;  // clean anchor followed by 
 inline constexpr int kDf2Layers = 5, kDf2Heads = 12, kDf2KvHeads = 4, kDf2HeadDim = 128;
 inline constexpr int kDf2QWidth = kDf2Heads * kDf2HeadDim, kDf2KvWidth = kDf2KvHeads * kDf2HeadDim;
 inline constexpr int kDf2FF = 3072, kDf2Block = 8, kDf2Drafts = kDf2Block - 1;
+inline constexpr int kDf2SelRank = 256, kDf2TopK = 16;
 inline constexpr int kDf2Taps = 4, kDf2TapWidth = kDf2Taps * kHidden;
 inline constexpr int kDf2TapLayers[kDf2Taps] = {3, 9, 15, 23};
 inline constexpr int kDf2Window = 2048, kDf2RingCap = 2080;

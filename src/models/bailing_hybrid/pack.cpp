@@ -43,7 +43,7 @@ bool check_experts(const core::ModelFile& file, std::string& err) {
     return false;
 }
 
-bool check_dflash2(const Json& geo, std::string& err) {
+bool check_dflash2(const Json& geo, bool& has_selector, std::string& err) {
     constexpr std::pair<const char*, int> fields[] = {
         {"version", 1}, {"layers", kDf2Layers}, {"n_head", kDf2Heads}, {"n_kv", kDf2KvHeads},
         {"head_dim", kDf2HeadDim}, {"ff", kDf2FF}, {"block_size", kDf2Block},
@@ -53,6 +53,13 @@ bool check_dflash2(const Json& geo, std::string& err) {
             err = std::string("missing or unsupported dflash2.") + key;
             return false;
         }
+    }
+    const auto* rank = geo.get("selector_rank");
+    const auto* top_k = geo.get("selector_top_k");
+    has_selector = rank || top_k;
+    if (has_selector && (!equals(rank, kDf2SelRank) || !equals(top_k, kDf2TopK))) {
+        err = "missing or unsupported dflash2.selector_rank or dflash2.selector_top_k";
+        return false;
     }
     const auto* theta = geo.get("rope_theta");
     const auto* eps = geo.get("rms_norm_eps");
@@ -161,13 +168,14 @@ bool Pack::open(const std::string& path, std::string& err) {
     const auto* index = meta.get("dflash2_tensors");
     const auto* section = file.find("dflash2/weights");
     has_dflash2 = df2 && index && section;
+    dflash2_has_selector = false;
     if (df2 || index || section) {
         if (!has_dflash2 || !df2->is_object() || !index->is_object()) {
             err = "missing or malformed dflash2 geometry, tensor index or weights section";
             return false;
         }
         Df2Weights df2_check;
-        if (!check_dflash2(*df2, err) || !bind_dflash2(df2_check, nullptr, err)) return false;
+        if (!check_dflash2(*df2, dflash2_has_selector, err) || !bind_dflash2(df2_check, nullptr, err)) return false;
     }
     if (!has_draft) return true;
     if (!equals(draft->get("block_size"), kDraftBlock) || !equals(draft->get("core_start"), kDraftCoreStart) ||
@@ -275,6 +283,12 @@ bool Pack::bind_dflash2(Df2Weights& w, uint8_t* base, std::string& err) {
         l.gate = fp8(b + "ffn_gate", kDf2FF, kHidden);
         l.up = fp8(b + "ffn_up", kDf2FF, kHidden);
         l.down = fp8(b + "ffn_down", kHidden, kDf2FF);
+    }
+    w.has_selector = dflash2_has_selector;
+    if (w.has_selector) {
+        w.sel_h = fp8("dflash2.sel_h", kDf2SelRank, kHidden);
+        w.pred = reinterpret_cast<const uint16_t*>(tensor("dflash2.selector.pred", kBf16, kDf2SelRank, kVocab));
+        w.succ = reinterpret_cast<const uint16_t*>(tensor("dflash2.selector.succ", kBf16, kDf2SelRank, kVocab));
     }
     return tensor.finish();
 }
