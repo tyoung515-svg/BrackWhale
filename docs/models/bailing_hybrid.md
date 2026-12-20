@@ -30,14 +30,23 @@ bin/basalt --serve --model BrackWhale-Tiny-NVFP4-FP8-UBTree.basalt \
   --gpu 0 --kv nvfp4 --max-context 4096 --spec 16 --suffix-draft 0
 ```
 
-UBTree uses one slot. `--spec 16` (the pack default) offers up to 15 tokens. `--spec 8` runs an eight-row
+UBTree uses one slot. `--spec 16` offers up to 15 tokens. `--spec 8` runs an eight-row
 bidirectional block with seven masks. Smaller limits cap the offers within the next supported block size.
 Use `--spec 0` for target-only decoding. Each step scores 64 candidates from the draft head against the
 previous global token ID, starting with the anchor, then follows one greedy chain. The target verifies it.
 
-The five layers attend to the full committed prefix. FP16 draft KV costs 40 KiB per configured token
-plus a rounded guard, about 160 MiB at 4K or 5 GiB at 128K. Check admission with `--gpu-plan` before
-increasing context. Prompt caching is disabled during UBTree drafting. A nonempty target-only checkpoint
+The converter accepts `--prefix-window full` (the control), `4096` or `2048` and `--default-block 16` or `8`.
+Omitting both preserves the full-prefix, 16-row pack. Pass the same choices to `--verify-only`.
+The engine reads the pack's block default unless given `--spec`. All 15 depth scales remain available.
+
+With a bounded window, the five draft layers use the entire committed prefix until it exceeds that
+length, then only the most recent 4,096 or 2,048 positions. The whole bidirectional block is visible in
+addition to those positions. Rotary positions stay absolute. The target still verifies against its full
+context. Limiting the draft prefix can change how many proposals it accepts.
+
+FP16 draft KV costs 40 KiB per cell. At 131,072 target positions the two bounded rings need 161.25 or
+81.25 MiB including guard cells. Full prefix needs 5 GiB plus the guard. Check admission with
+`--gpu-plan`. Prompt caching is disabled during UBTree drafting. A nonempty target-only checkpoint
 lacks draft KV and requires replay of the prefix. The preview measurements below cover the older packs.
 
 ## Architecture

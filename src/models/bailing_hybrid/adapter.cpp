@@ -40,7 +40,7 @@ public:
         const bool loaded = !o.model.empty() && pack.open(o.model, err);
         const bool present = loaded && (pack.has_dflash2 || pack.has_draft);
         const int max_spec = pack.has_dflash2 ? pack.df2.block : kSelfRows;
-        if (!o.spec_given) o.spec = present ? max_spec : 0;
+        if (!o.spec_given) o.spec = !present ? 0 : pack.has_dflash2 ? pack.df2_default_block : kSelfRows;
         if (o.spec >= 2 && !present) {
             log::warn("basalt bailing_hybrid", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
@@ -50,7 +50,7 @@ public:
             o.spec = max_spec;
         }
         if (loaded && pack.df2.ubtree() && o.spec >= 2 && o.prompt_cache) {
-            log::info("basalt bailing_hybrid", "prompt cache disabled for full-prefix UBTree");
+            log::info("basalt bailing_hybrid", "prompt cache disabled for UBTree");
             o.prompt_cache = 0;
         }
         return model::check_kv(kv_formats(), o.kv, "basalt bailing_hybrid");

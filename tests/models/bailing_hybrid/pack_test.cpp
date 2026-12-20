@@ -11,6 +11,13 @@ void check(bool ok, const std::string& why) {
 }
 
 int main(int argc, char** argv) {
+    int window = kContext, block = kUbTree.block;
+    if (argc >= 4 && std::string(argv[1]) == "--window") {
+        window = std::stoi(argv[2]);
+        block = std::stoi(argv[3]);
+        argc -= 3;
+        argv += 3;
+    }
     check(argc >= 6, "expected UBTree Lite Lite+selector self bare [invalid packs...]");
     for (int i = 1; i < argc; ++i) {
         Pack p;
@@ -33,12 +40,24 @@ int main(int argc, char** argv) {
             check(bool(w.unary_scale) == p.df2.ubtree() && bool(w.correction_scale) == p.df2.ubtree(), "depth scales");
             const auto& last = w.has_selector ? w.sel_h : w.layers.back().down;
             check(reinterpret_cast<uint8_t*>(last.w_scales_bf16 + last.rows) == buffer.data() + bytes, "scales");
-            for (int context : {1, 2048, 4096, 131072}) {
+            check(p.df2_default_block == (i == 1 ? block : 8), "default block");
+            check(p.df2.block == (i == 1 ? 16 : 8), "trained block");
+            for (int context : {1, 2047, 2048, 2049, 4095, 4096, 4097, kContext}) {
                 for (int spec : {2, 7, 8, 9, 15, 16}) {
                     const auto g = p.df2.runtime(context, spec);
                     check(g.block == (i == 1 && spec > 8 ? 16 : 8), "block");
-                    check(g.window == (i == 1 ? context : 2048), "visible prefix");
+                    check(g.window == (i == 1 ? std::min(context, window) : 2048), "visible prefix");
+                    check(g.attention_window() == (i == 1 ? g.window + 1 : 2048), "anchor");
                     check(g.capacity() % 32 == 0 && g.capacity() >= g.window + 16, "KV guard");
+                    if (i == 1 && window < kContext && context == kContext) {
+                        check(g.capacity() == window + 32, "bounded ring");
+                        for (int pos : {window - 1, window, window + 1, g.capacity() - 1, kContext - 1}) {
+                            const int lo = std::max(0, pos - g.attention_window() + 1);
+                            check(pos - lo == std::min(pos, window), "committed count");
+                            // Even after rejecting every row of a verify, the oldest live KV survives.
+                            check(pos + kDecodeMax - 1 - g.capacity() < lo, "verify alias");
+                        }
+                    }
                     check(w.fc.k == g.tap_width() && w.layers.back().o.k == g.q_width() &&
                           w.layers[0].k.rows == g.kv_width(), "matrix widths");
                 }

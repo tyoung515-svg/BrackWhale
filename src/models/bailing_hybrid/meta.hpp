@@ -3,6 +3,8 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/model/adapter.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::bailing_hybrid {
 
 inline constexpr char kArch[] = "bailing_hybrid";
@@ -24,12 +26,14 @@ struct Df2Geometry {
     int tap_width() const { return taps * kHidden; }
     int drafts() const { return block - 1; }
     bool ubtree() const { return version == 2; }
+    // GQA counts the anchor. UBTree counts only committed rows, Lite already includes the anchor.
+    int attention_window() const { return window + int(ubtree()); }
     // A rejected tail and the new bidirectional block must never alias a live prefix cell.
     int capacity() const { return (window + kDecodeMax + 31) & ~31; }
     Df2Geometry runtime(int context, int spec) const {
         auto g = *this;
         if (ubtree()) {
-            g.window = context;
+            g.window = std::min(window, context);
             if (spec <= 8) g.block = 8;
         }
         return g;

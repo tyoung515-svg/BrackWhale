@@ -3,6 +3,7 @@
 #include "models/bailing_hybrid/kernels/dflash2.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -122,6 +123,50 @@ void kernel_checks(bool profile = false) {
     std::cout << "PASS tap and block kernels, random Lite/B8/B16 max abs and rel vs CPU 0\n";
 }
 
+// Uniform scores turn visibility into a count. Mark cells on both sides of the prefix and block.
+void window_checks() {
+    for (int window : {2048, 4096}) for (int width : {8, 16}) {
+        auto g = kUbTree.runtime(kContext, width);
+        g.window = window;
+        const int cap = g.capacity(), stride = g.kv_width(), count = width * stride;
+        Buffers a;
+        auto* q = upload(a, std::vector<float>(count));
+        auto* k = upload(a, std::vector<uint16_t>(cap * stride));
+        auto* v = static_cast<uint16_t*>(a.alloc(cap * stride * sizeof(uint16_t)));
+        auto* out = static_cast<float*>(a.alloc(count * sizeof(float)));
+        auto* pos_dev = static_cast<int32_t*>(a.alloc(sizeof(int32_t)));
+        const int cells = window + width;
+        const auto n = kernels::gqa_decode_scratch_floats(cells, width, g.heads, kDf2HeadDim);
+        auto* scratch = static_cast<float*>(a.alloc(n * sizeof(float)));
+        kernels::GqaWindowSeg seg;
+        seg.k_cache = k;
+        seg.v_cache = v;
+        seg.T = seg.hi = width;
+        seg.window = g.attention_window();
+        seg.cap = cap;
+        seg.block = true;
+        seg.pos_dev = pos_dev;
+        std::vector<uint16_t> values(cap * stride);
+        for (int pos : {window - 1, window, window + 1, cap - 1, cap, cap + 1, 2 * cap + 31, kContext - 1}) {
+            std::fill(values.begin(), values.end(), 0);
+            const int lo = std::max(0, pos - window);
+            const int marks[] = {lo, pos - 1, pos, pos + width - 1, lo - 1, pos + width};
+            for (int d = 0; d < 6; ++d)
+                for (int h = 0; h < g.heads; ++h)
+                    values[((marks[d] + cap) % cap) * stride + h * kDf2HeadDim + d] = 0x3c00; // fp16 one
+            check(cudaMemcpy(v, values.data(), values.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(pos_dev, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+            kernels::gqa_window_attn_segs(q, g.heads, g.kv_heads, kDf2HeadDim, &seg, 1, scratch, cells, out, nullptr);
+            const auto result = fetch(out, count);
+            for (int i = 0; i < count; ++i) {
+                const float expected = i % kDf2HeadDim < 4 ? 1.f / (pos - lo + width) : 0.f;
+                require(std::abs(result[i] - expected) < 1.e-9f, "wrong prefix or block at " + std::to_string(pos));
+            }
+        }
+        std::cout << "PASS GQA prefix boundaries W" << window << " B" << width << "\n";
+    }
+}
+
 struct Chain {
     std::vector<int32_t> ids;
     std::vector<float> conf;
@@ -224,6 +269,11 @@ void replay(Session& s, int width) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "--windows") {
+        check(cudaSetDevice(0));
+        window_checks();
+        return 0;
+    }
     if (argc == 2 && (std::string(argv[1]) == "--kernels" || std::string(argv[1]) == "--time")) {
         check(cudaSetDevice(0));
         kernel_checks(std::string(argv[1]) == "--time");

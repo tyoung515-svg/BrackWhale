@@ -182,6 +182,7 @@ bool Pack::open(const std::string& path, std::string& err) {
             !core::parse_json(reinterpret_cast<const char*>(raw.data()), raw.size(), sidecar, err)) return false;
     }
     df2 = extra ? kUbTree : kLite;
+    df2_default_block = df2.block;
     const auto& info = extra ? sidecar : meta;
     const auto* geometry_df2 = info.get("dflash2");
     const auto* index = info.get("dflash2_tensors");
@@ -192,6 +193,18 @@ bool Pack::open(const std::string& path, std::string& err) {
         if (!has_dflash2 || !geometry_df2->is_object() || !index->is_object()) {
             err = "missing or malformed dflash2 geometry, tensor index or weights section";
             return false;
+        }
+        if (df2.ubtree()) {
+            const auto* window = geometry_df2->get("window");
+            if (equals(window, 2048) || equals(window, 4096)) df2.window = (int) window->u64();
+            // The selector always stores the full set of depth scales, even for a shorter default.
+            if (const auto* block = geometry_df2->get("default_block")) {
+                if (!equals(block, 8) && !equals(block, df2.block)) {
+                    err = "unsupported dflash2.default_block";
+                    return false;
+                }
+                df2_default_block = (int) block->u64();
+            }
         }
         Df2Weights df2_check;
         if (!check_dflash2(*geometry_df2, df2, dflash2_has_selector, err) || !bind_dflash2(df2_check, nullptr, err)) return false;

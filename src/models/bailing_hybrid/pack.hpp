@@ -101,6 +101,7 @@ struct Pack {
     model::ModelDesc desc;
     core::Json sidecar;
     Df2Geometry df2 = kLite;
+    int df2_default_block = kLite.block;
     uint64_t dense_bytes = 0, scale_count = 0;
     uint64_t dflash2_scale_count = 0;
     bool has_draft = false, has_dflash2 = false, dflash2_has_selector = false;

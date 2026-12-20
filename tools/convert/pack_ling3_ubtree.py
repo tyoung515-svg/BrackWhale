@@ -103,7 +103,7 @@ def tensors(checkpoint, source):
     check(not state, f"unexpected keys {list(state)}")
 
 
-def sidecar(checkpoint, source):
+def sidecar(checkpoint, source, window, block):
     data, index = bytearray(), {}
     for key, x in tensors(checkpoint, source):
         name = "dflash2." + key
@@ -114,15 +114,23 @@ def sidecar(checkpoint, source):
                            section=SECTION, offset=len(data))
         data.extend(x.contiguous().view(torch.uint8).numpy().tobytes())
     check(len(index) == 100 and len(data) % 16 == 0, "invalid sidecar")
-    return dict(dflash2=GEOMETRY, dflash2_tensors=index), data
+    geometry = dict(GEOMETRY, window=window)
+    if block != geometry["block_size"]:
+        geometry["default_block"] = block
+    return dict(dflash2=geometry, dflash2_tensors=index), data
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("target", "lite", "checkpoint", "output"):
         ap.add_argument("--" + name, type=Path, required=True)
+    ap.add_argument("--prefix-window", choices=("full", "4096", "2048"), default="full",
+                    help="maximum committed positions visible to each draft block")
+    ap.add_argument("--default-block", type=int, choices=(8, 16), default=16,
+                    help="block width when the engine is started without --spec")
     ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
+    window = GEOMETRY["window"] if args.prefix_window == "full" else int(args.prefix_window)
     base, lite = (mf.ModelFile(str(p)) for p in (args.target, args.lite))
     for name in base.names():
         check(base.verify(name) and lite.verify(name), f"bad source checksum {name}")
@@ -135,7 +143,7 @@ def main():
         print(name, base.sections[name][2].hex(), flush=True)
     source = embedding(base)
     if not args.verify_only:
-        index, data = sidecar(args.checkpoint, source)
+        index, data = sidecar(args.checkpoint, source, window, args.default_block)
         with closing(mf.ModelWriter(str(args.output), exclusive=True)) as writer:
             for name in base.names():
                 writer.add_file(name, *base.at(name))
@@ -148,7 +156,7 @@ def main():
         check(pack.verify(name), f"checksum mismatch {name}")
         if name in base.sections:
             check(pack.sections[name][1:] == base.sections[name][1:], f"changed target section {name}")
-    index, data = sidecar(args.checkpoint, source)
+    index, data = sidecar(args.checkpoint, source, window, args.default_block)
     check(json.loads(pack.read(INDEX)) == index and pack.read(SECTION) == data, "sidecar recomputation mismatch")
     print(f"PASS {len(base.names())} identical target sections, 100 tensors, {len(data)} sidecar bytes",
           pack.sections[SECTION][2].hex())

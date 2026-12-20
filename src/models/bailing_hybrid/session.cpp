@@ -64,9 +64,13 @@ bk::RopeSpec df2_rope(const Df2Geometry& g) {
 
 // A diagnostic run compares the first block with a reference conditioned on the same prefix.
 template<class T>
-void dump_rows(const std::string& dir, const std::string& name, const T* src, size_t count, cudaStream_t stream) {
+void dump_rows(const std::string& dir, const std::string& name, const T* src, size_t count, cudaStream_t stream,
+               size_t offset = 0, size_t capacity = 0) {
     std::vector<T> host(count);
-    if (cudaMemcpyAsync(host.data(), src, count * sizeof(T), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+    const size_t first = capacity ? std::min(count, capacity - offset) : count;
+    if (cudaMemcpyAsync(host.data(), src + offset, first * sizeof(T), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        (first < count && cudaMemcpyAsync(host.data() + first, src, (count - first) * sizeof(T),
+                                          cudaMemcpyDeviceToHost, stream) != cudaSuccess) ||
         cudaStreamSynchronize(stream) != cudaSuccess) throw std::runtime_error("cannot read " + name);
     auto* file = platform::open_file_utf8(dir + "/" + name, "wb");
     if (!file) throw std::runtime_error("cannot open " + name);
@@ -812,6 +816,8 @@ model::Result Session::df2_reset(int pos) {
 }
 
 void Session::df2_commit_prompt(int rows, int pos) {
+    // A prompt chunk writes all its cells in parallel. It must fit even in the smallest sliding ring.
+    static_assert(kChunk <= 2048);
     const auto& w = m_.dflash2_weights();
     const auto rope = df2_rope(g_);
     if (!df2_dump_.empty()) dump_rows(df2_dump_, "taps", df2_.taps_bf16, rows * g_.tap_width(), stream_);
@@ -1171,10 +1177,12 @@ void Session::df2_draft_step() {
 
     if (!df2_dump_.empty()) {
         dump_rows(df2_dump_, "block", df2_.x, g_.block * kHidden, stream_);
-        const size_t count = (size_t) df2_ctrl_host_->pos * g_.kv_width();
-        if (count) {
-            dump_rows(df2_dump_, "key", df2_.ring[0].k, count, stream_);
-            dump_rows(df2_dump_, "value", df2_.ring[0].v, count, stream_);
+        const int pos = df2_ctrl_host_->pos, rows = std::min(pos, g_.window);
+        if (rows) {
+            const size_t stride = g_.kv_width(), capacity = g_.capacity() * stride;
+            const size_t offset = (pos - rows) % g_.capacity() * stride;
+            dump_rows(df2_dump_, "key", df2_.ring[0].k, rows * stride, stream_, offset, capacity);
+            dump_rows(df2_dump_, "value", df2_.ring[0].v, rows * stride, stream_, offset, capacity);
         }
     }
 
@@ -1184,7 +1192,7 @@ void Session::df2_draft_step() {
     gs.pos0 = gs.min_pos = df2_min_pos_;
     gs.T = g_.block;
     gs.hi = gs.pos0 + gs.T;
-    gs.window = g_.window;
+    gs.window = g_.attention_window();
     gs.cap = g_.capacity();
     gs.block = true;
     gs.pos_dev = &ctrl->pos;
