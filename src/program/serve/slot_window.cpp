@@ -51,7 +51,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    if (sl.sfx && most >= 2 && !(is_tree && s.preserve_draft_tree())) {
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
@@ -410,7 +410,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
+        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n &&
+            !(sl.dprob[0] > 1.5f && s.preserve_draft_tree())) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
             if (joint >= 0.60) {

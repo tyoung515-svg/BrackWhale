@@ -1,4 +1,4 @@
-// Run with a pack, block width and fresh diagnostic directory. stdin holds a prefix and anchor.
+// Run with a pack, block width and fresh diagnostic directory or --tree. stdin holds a prefix and anchor.
 #include "models/bailing_hybrid/session.hpp"
 #include "models/bailing_hybrid/kernels/dflash2.hpp"
 #include "basalt/core/loader.hpp"
@@ -173,17 +173,95 @@ struct Chain {
     bool operator==(const Chain&) const = default;
 };
 
-Chain draft(Session& s, int pos, int32_t anchor, int count) {
+Chain proposal(Session& s, int pos, int32_t anchor, int count) {
     Chain c;
     c.ids.resize(count);
     c.conf.resize(count);
     int n = 0;
     check(s.draft_begin(anchor, pos, count));
     check(s.draft_end(c.ids.data(), c.conf.data(), count, n, {}));
-    require(n == count, "short chain");
-    for (int i = 0; i < n; ++i)
+    require(n > 0 && n <= count, "invalid proposal width");
+    c.ids.resize(n);
+    c.conf.resize(n);
+    return c;
+}
+
+Chain draft(Session& s, int pos, int32_t anchor, int count) {
+    auto c = proposal(s, pos, anchor, count);
+    require((int) c.ids.size() == count, "short chain");
+    for (int i = 0; i < count; ++i)
         require(c.ids[i] >= 0 && c.ids[i] < kVocab && c.conf[i] > 0 && c.conf[i] <= 1, "invalid proposal");
     return c;
+}
+
+void tree_replay(Session& s, int width, const std::vector<int32_t>& ids) {
+    require(s.preserve_draft_tree(), "expected tree mode");
+    model::PrefillRequest prefix;
+    prefix.tokens = ids.data();
+    prefix.n_tokens = (int) ids.size() - 1;
+    const int pos = prefix.n_tokens;
+    auto tree = [&](int p, int32_t anchor) {
+        auto c = proposal(s, p, anchor, width - 1);
+        require(c.conf.front() == 2.f, "missing tree marker");
+        return c;
+    };
+    std::vector<int32_t> picks(width);
+    std::vector<float> bias(kVocab), reference(kVocab), actual(kVocab);
+    // Force a miss, then the first child twice, then probe for a non-first child.
+    bool branched = false;
+    for (int i = -2; i < width - 1; ++i) {
+        check(s.prefill_chunk(prefix));
+        auto c = tree(pos, ids.back());
+        if (i >= (int) c.ids.size()) break;
+        int32_t force = c.ids[std::max(i, 0)];
+        if (i == -2) {
+            force = 0;
+            while (force == ids.back() || std::find(c.ids.begin(), c.ids.end(), force) != c.ids.end()) ++force;
+        }
+        require(force >= 0 && force < kVocab, "bad draft ID");
+        bias[force] = 1.e5f;
+        check(s.set_logit_bias(bias.data()));
+        int accepted = -1;
+        c.ids.insert(c.ids.begin(), ids.back());
+        model::DecodeRequest r;
+        r.tokens = c.ids.data();
+        r.n_tokens = (int) c.ids.size();
+        r.pos = pos;
+        r.row_tokens = picks.data();
+        r.tree_accepted = &accepted;
+        check(s.decode_window(r));
+        check(s.set_logit_bias(nullptr));
+        bias[force] = 0;
+        require(accepted >= 0 && accepted < r.n_tokens && picks[0] == force, "tree walk failed");
+        if (i == -1 || i == 0) {
+            require(accepted > 0, "first child rejected");
+            const int keep = 1;
+            model::ModelSession* sessions[] = {&s};
+            if (i == -1) check(s.decode_kept(sessions, &keep, 1));
+            model::DecodeRequest next;
+            next.tokens = picks.data();
+            next.n_tokens = 1;
+            next.pos = pos + keep;
+            next.logits = i == -1 ? reference.data() : actual.data();
+            check(s.decode_window(next));
+            if (i == 0) require(actual == reference, "implicit tree rollback differs from decode_kept");
+            continue;
+        }
+        if (i == -2) require(accepted == 0, "unexpected child on a miss");
+        else if (!accepted || force == c.ids[1]) continue;
+        else branched = true;
+        auto consumed = ids;
+        consumed.insert(consumed.end(), picks.begin(), picks.begin() + accepted);
+        const int end = (int) consumed.size();
+        const auto after = tree(end, picks[accepted]);
+        check(s.set_history(consumed.data(), end));
+        require(tree(end, picks[accepted]) == after, "tree draft differs after restoring consumed inputs");
+        if (branched) break;
+    }
+    require(!s.running_restored(pos, nullptr).ok(), "accepted target-only restore");
+    check(s.running_restored(0, nullptr));
+    check(s.set_history(nullptr, 0));
+    std::cout << "PASS tree replay B" << width << " non-first child exercised=" << branched << "\n";
 }
 
 // Replay the same device inputs through the sequential implementation of candidate_path.
@@ -279,7 +357,7 @@ int main(int argc, char** argv) try {
         kernel_checks(std::string(argv[1]) == "--time");
         return 0;
     }
-    require(argc == 4 || argc == 5, "expected pack, width, dump directory [full]");
+    require(argc == 4 || argc == 5, "expected pack, width, dump directory or --tree [full]");
     const int width = std::stoi(argv[2]);
     require(width == 8 || width == 16, "invalid block width");
     check(cudaSetDevice(0));
@@ -291,7 +369,8 @@ int main(int argc, char** argv) try {
     req.spec = width;
     req.kv = "nvfp4";
     req.draft = true;
-    req.diag_dump = argv[3];
+    const bool tree = std::string(argv[3]) == "--tree";
+    if (!tree) req.diag_dump = argv[3];
     std::vector<std::unique_ptr<model::ModelSession>> sessions;
     core::Loader loader;
     core::LoadPlan plan;
@@ -306,6 +385,11 @@ int main(int argc, char** argv) try {
     std::vector<int32_t> ids;
     for (int32_t id; std::cin >> id;) ids.push_back(id);
     require(ids.size() >= 2 && ids.size() <= 2049, "expected a one-chunk prefix and anchor");
+    if (tree) {
+        tree_replay(s, width, ids);
+        check(cudaDeviceSynchronize());
+        return 0;
+    }
     model::PrefillRequest r;
     r.tokens = ids.data();
     r.n_tokens = (int) ids.size() - 1;

@@ -1090,7 +1090,6 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     }
     has_tree_ = false;
-    window_is_tree_ = false;
     if (auto result = prepare_decode(r); !result.ok()) return result;
     if (use_tree) {
         const int T = r.n_tokens;
@@ -1552,6 +1551,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
             const char* e = std::getenv("BASALT_TREE_MAX_T");
             return (e && e[0]) ? std::atoi(e) : 15;
         }();
+        static const int ctx_cap = [] {
+            const char* e = std::getenv("BASALT_TREE_CTX_CAP");
+            return (e && e[0]) ? std::atoi(e) : 65536;
+        }();
         static const bool use_buckets = [] {
             const char* e = std::getenv("BASALT_TREE_BUCKETS");
             return e && std::strcmp(e, "1") == 0;
@@ -1571,6 +1574,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         }();
         int max_nodes = std::min({h_dtree_->n_nodes, spec_window_, max_n + 1, kWindow});
         if (cap_t >= 2 && cap_t < max_nodes) max_nodes = cap_t;
+        if (ctx_cap > 0 && !fixed && next_ >= ctx_cap) max_nodes = std::min(max_nodes, 4);
         int best_T = max_nodes;
         if (!fixed && max_nodes >= 2) {
             const float pass_cost = mla_k * ((float) next_ / 32768.0f);

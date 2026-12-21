@@ -1,8 +1,10 @@
 // src/kernels/cuda/logprobs.cu - a pick's log probability and its row's likeliest tokens (see the header).
 #include "basalt/kernels/logprobs.hpp"
+#include "warp_order.cuh"
 
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 
 namespace basalt::kernels {
@@ -12,6 +14,63 @@ constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
 constexpr int kPart = 4 + 2 * kLogprobMaxTop;   // a chunk's scratch: max, (pad), exp sum (double), top ids, top values
 constexpr int kMaxVocab = 1 << 20;              // the widest head the merge's shared memory holds
+
+// Each lane holds ranks lane and lane + 32. Real -inf entries precede padding.
+struct Warp64 { Cand lo, hi; };
+__device__ __forceinline__ Cand missing() { return {-INFINITY, INT_MAX}; }
+static_assert(kLogprobMaxTop == 64 && kLogprobChunk == 8 * kThreads && kWarps == 8);
+
+// Finish a bitonic sequence, first across the two halves, then within each half.
+__device__ __forceinline__ Warp64 finish64(Cand a, Cand b) {
+    const bool swap = cand_first(b, a);
+    Warp64 c{swap ? b : a, swap ? a : b};
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const bool lower = (threadIdx.x & stride) == 0;
+        c.lo = cand_exchange(c.lo, stride, lower);
+        c.hi = cand_exchange(c.hi, stride, lower);
+    }
+    return c;
+}
+
+__device__ __forceinline__ Warp64 sort64(Cand a, Cand b) {
+    a = warp_sort32(a);
+    b = warp_sort32(b);
+    return finish64(a, cand_shfl_xor(b, 31));
+}
+
+// Compare A[i] with B[63-i]. The better half is itself bitonic.
+__device__ __forceinline__ Warp64 merge64(Warp64 a, Warp64 b) {
+    const Cand lo = cand_shfl_xor(b.hi, 31), hi = cand_shfl_xor(b.lo, 31);
+    return finish64(cand_first(lo, a.lo) ? lo : a.lo, cand_first(hi, a.hi) ? hi : a.hi);
+}
+
+__device__ __forceinline__ Warp64 block_top64(Warp64 local, Cand (*lists)[64], int tid) {
+    const int warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int d = 1; d < kWarps; d <<= 1) {
+        // Each retiring warp publishes once to its own list. Later rounds never overwrite it.
+        if ((warp & (2 * d - 1)) == d) {
+            lists[warp][lane] = local.lo;
+            lists[warp][lane + 32] = local.hi;
+        }
+        __syncthreads();
+        if ((warp & (2 * d - 1)) == 0)
+            local = merge64(local, {lists[warp + d][lane], lists[warp + d][lane + 32]});
+    }
+    return local;
+}
+
+__device__ __forceinline__ Cand chunk_cand(const float* x, int i, int n, int i0) {
+    if (i >= n || isnan(x[i])) return missing();
+    return {x[i], i0 + i};
+}
+
+__device__ __forceinline__ Warp64 load64(const float* part, int lane) {
+    const auto* ids = reinterpret_cast<const int*>(part) + 4;
+    const float* v = part + 4 + kLogprobMaxTop;
+    return {{v[lane], ids[lane]}, {v[lane + 32], ids[lane + 32]}};
+}
 
 // the better of two (value, id) entries: the larger value, ties to the lower id
 __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
@@ -36,6 +95,7 @@ __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
 }
 
 // chunk `chunk` of row `row`: its max, the sum of exp(x - max) and its `top` likeliest entries (raw logits)
+template<bool top64>
 __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, int top, float* __restrict__ scratch, int chunk,
                             int row, int tid) {
     __shared__ float s_x[kLogprobChunk];
@@ -67,6 +127,27 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
         part[0] = mx;
         reinterpret_cast<double*>(part)[1] = total;
     }
+    if constexpr (top64) {
+        __shared__ Cand lists[kWarps][64];
+        Warp64 pairs[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = tid + 2 * j * kThreads;
+            pairs[j] = sort64(chunk_cand(s_x, i, n, i0), chunk_cand(s_x, i + kThreads, n, i0));
+        }
+        const Warp64 a = merge64(pairs[0], pairs[1]);
+        const Warp64 b = merge64(pairs[2], pairs[3]);
+        const Warp64 best = block_top64(merge64(a, b), lists, tid);
+        if (tid < 32) {
+            auto* ids = reinterpret_cast<int*>(part) + 4;
+            float* v = part + 4 + kLogprobMaxTop;
+            ids[tid] = best.lo.id;
+            ids[tid + 32] = best.hi.id;
+            v[tid] = best.lo.v;
+            v[tid + 32] = best.hi.v;
+        }
+        return;
+    }
     float pv = INFINITY;
     int pi = -1;
     for (int j = 0; j < top; ++j) {
@@ -84,7 +165,22 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
     }
 }
 
+__device__ __forceinline__ void store_cand(float* o, int j, Cand c, int n_vocab, float mx, double lse, double inf_lp) {
+    const bool real = c.id < n_vocab;
+    reinterpret_cast<int*>(o)[2 + 2 * j] = real ? c.id : -1;
+    if (!real) {
+        o[3 + 2 * j] = -INFINITY;
+    } else if (isfinite(mx)) {
+        o[3 + 2 * j] = (float) ((double) c.v - lse);
+    } else if (mx > 0.0f) {
+        o[3 + 2 * j] = c.v == mx ? (float) inf_lp : -INFINITY;
+    } else {
+        o[3 + 2 * j] = -INFINITY;
+    }
+}
+
 // row `row`: the chunks merged in order, then the top entries among their candidates
+template<bool top64>
 __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, const int32_t* __restrict__ picks, int top,
                             float* __restrict__ out, const float* __restrict__ scratch, int row, int tid) {
     __shared__ float s_v[kWarps];
@@ -133,6 +229,20 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
     __syncthreads();
     const double lse = s_lse;
     const double inf_lp = s_inf_lp;
+    if constexpr (top64) {
+        __shared__ Cand lists[kWarps][64];
+        const int warp = tid >> 5, lane = tid & 31;
+        Warp64 local{missing(), missing()};
+        if (warp < nc) local = load64(parts + warp * kPart, lane);
+        for (int c = warp + kWarps; c < nc; c += kWarps)
+            local = merge64(local, load64(parts + c * kPart, lane));
+        const Warp64 best = block_top64(local, lists, tid);
+        if (warp == 0) {
+            store_cand(o, lane, best.lo, n_vocab, mx, lse, inf_lp);
+            store_cand(o, lane + 32, best.hi, n_vocab, mx, lse, inf_lp);
+        }
+        return;
+    }
     const int nk = nc * top;   // candidates: `top` per chunk (a short last chunk pads with -inf)
     float pv = INFINITY;
     int pi = -1;
@@ -146,33 +256,23 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
             if (id < n_vocab && after(v, id, pv, pi) && better(v, id, bv, bi)) { bv = v; bi = id; }
         }
         block_best(bv, bi, s_v, s_i, tid);
-        if (tid == 0) {
-            const bool real = bi < n_vocab;
-            reinterpret_cast<int*>(o)[2 + 2 * j] = real ? bi : -1;
-            if (!real) {
-                o[3 + 2 * j] = -INFINITY;
-            } else if (isfinite(mx)) {
-                o[3 + 2 * j] = (float) ((double) bv - lse);
-            } else if (mx > 0.0f) {
-                o[3 + 2 * j] = bv == mx ? (float) inf_lp : -INFINITY;
-            } else {
-                o[3 + 2 * j] = -INFINITY;
-            }
-        }
+        if (tid == 0) store_cand(o, j, {bv, bi}, n_vocab, mx, lse, inf_lp);
         pv = bv;
         pi = bi;
     }
 }
 
+template<bool top64>
 __global__ void __launch_bounds__(kThreads) chunk_kernel(const float* __restrict__ logits, int64_t ld, int n_vocab, int top,
                                                          float* __restrict__ scratch) {
-    chunk_stage(logits, ld, n_vocab, top, scratch, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+    chunk_stage<top64>(logits, ld, n_vocab, top, scratch, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
+template<bool top64>
 __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict__ logits, int64_t ld, int n_vocab,
                                                          const int32_t* __restrict__ picks, int top,
                                                          float* __restrict__ out, const float* __restrict__ scratch) {
-    merge_stage(logits, ld, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
+    merge_stage<top64>(logits, ld, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
 }
 
 }  // namespace
@@ -183,9 +283,14 @@ void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* p
     if (n_rows <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
     top = top < 0 ? 0 : top > kLogprobMaxTop ? kLogprobMaxTop : top;
     const cudaStream_t st = (cudaStream_t) stream;
-    chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, ld, n_vocab, top,
-                                                                                                        scratch);
-    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, ld, n_vocab, picks, top, out, scratch);
+    const dim3 grid(row_logprobs_chunks(n_vocab), n_rows);
+    if (top == 64) {
+        chunk_kernel<true><<<grid, kThreads, 0, st>>>(logits, ld, n_vocab, top, scratch);
+        merge_kernel<true><<<n_rows, kThreads, 0, st>>>(logits, ld, n_vocab, picks, top, out, scratch);
+    } else {
+        chunk_kernel<false><<<grid, kThreads, 0, st>>>(logits, ld, n_vocab, top, scratch);
+        merge_kernel<false><<<n_rows, kThreads, 0, st>>>(logits, ld, n_vocab, picks, top, out, scratch);
+    }
 }
 
 }  // namespace basalt::kernels

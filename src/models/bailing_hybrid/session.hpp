@@ -61,6 +61,7 @@ public:
     std::string info_words() const override;
     int max_window() const override { return draft_on_ ? spec_window_ : 1; }
     bool copy_drafts() const override { return draft_on_; }
+    bool preserve_draft_tree() const override { return tree_on_; }
     int max_verify_window() const override { return kWindow; }
     bool window_cold() const override { return cold_; }
     size_t running_bytes() const override { return recurrent_bytes(); }
