@@ -368,6 +368,12 @@ size_t Session::DraftScratch::layout(core::DeviceArena* arena, Df2Scratch* df2, 
         }
         take(df2->ctrl, 1);
         take(df2->result, 1);
+        if (g.ubtree() && selector_vocab > 0) {
+            take(tree_kda_states, (size_t) kDecodeMax * kInner * kDim);
+            take(tree_save_mask, 1);
+            take(d_tree, 1);
+            take(d_tree_out, 1);
+        }
         return take.bytes;
     }
     take(h, kSelfRows * kHidden);
@@ -398,13 +404,23 @@ model::Result Session::init(const Session* first, int slot) {
     if (layout_.bytes != kBlob || !moe::tile_layout_ok(layout_) || !fp4::tma_fits(kHidden, kFF))
         return fail("unsupported NVFP4 expert layout");
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaMallocHost(&stage_, 3 * kWindow * sizeof(int32_t)) != cudaSuccess)
+        cudaMallocHost(&stage_, (3 * kWindow + 4) * sizeof(int32_t)) != cudaSuccess)
         return fail("cannot create the decode stream or staging buffer");
     if (draft_on_) {
         const auto status = dflash2_on_ ? cudaMallocHost(&df2_ctrl_host_, sizeof(Df2Control))
                                         : cudaMallocHost(&draft_ctrl_host_, sizeof(DraftControl));
         if (status != cudaSuccess || cudaMallocHost(&draft_output_host_, sizeof(DraftOutput)) != cudaSuccess)
             return fail("cannot allocate draft staging buffers");
+        if (dflash2_on_ && g_.ubtree() && m_.dflash2_weights().has_selector && m_.slots() == 1 &&
+            spec_window_ >= 2 && df2_dump_.empty()) {
+            const char* chain_env = std::getenv("BASALT_UBTREE_CHAIN");
+            if (!chain_env || std::strcmp(chain_env, "1") != 0) {
+                if (cudaMallocHost(&h_dtree_, sizeof(bk::DraftTree)) != cudaSuccess ||
+                    cudaMallocHost(&h_tree_out_, sizeof(bk::TreeVerifyOut)) != cudaSuccess)
+                    return fail("cannot allocate UBTree host buffers");
+                tree_on_ = true;
+            }
+        }
     }
     if (cublasCreate(&blas_) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas_, stream_) != CUBLAS_STATUS_SUCCESS)
         return fail("cannot initialize cuBLAS for prefill");
@@ -493,6 +509,8 @@ Session::~Session() {
     if (g_prof.enabled && g_prof.dec_calls > 0) g_prof.report_and_reset(g_prof.last_pos);
     if (stream_) cudaStreamSynchronize(stream_);
     for (auto& step : steps_) step.graph = {};
+    for (auto& step : tree_steps_) step.graph = {};
+    for (auto& step : df2_commit_steps_) step.graph = {};
     draft_graph_.graph = {};
     if (blas_) cublasDestroy(blas_);
     for (auto* p : draw_buffers_) cudaFree(p);
@@ -501,6 +519,8 @@ Session::~Session() {
     if (draft_ctrl_host_) cudaFreeHost(draft_ctrl_host_);
     if (df2_ctrl_host_) cudaFreeHost(df2_ctrl_host_);
     if (draft_output_host_) cudaFreeHost(draft_output_host_);
+    if (h_dtree_) cudaFreeHost(h_dtree_);
+    if (h_tree_out_) cudaFreeHost(h_tree_out_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -529,9 +549,15 @@ void Session::lora(const LoraPair& pair, const float* x, float* y, int in, int o
 void Session::kda(const Pass& p, const KdaWeights& w, int index, int rows) {
     const bool prompt = p.prompt;
     const int n = rows * kInner;
-    float *q = p.work, *k = q + n, *v = k + n, *f = v + n, *z = f + n;
-    float *qt = z + n, *kt = qt + n, *vt = kt + n, *decay = vt + n;
-    float *scan = decay + n, *norm = scan + n, *b = norm + n, *beta = b + rows * kHeads;
+    const bool save_replay = draft_on_ && !p.drafting && !prompt && rows > 1 && rows <= kDecodeMax;
+    auto& rep = d_.kda_replay[index];
+    float *q = save_replay ? rep.raw : p.work;
+    float *k = q + n, *v = k + n;
+    float *f = save_replay ? p.work : v + n, *z = f + n;
+    float *qt = save_replay ? rep.front : z + n;
+    float *kt = qt + n, *vt = kt + n, *decay = vt + n;
+    float *scan = save_replay ? z + n : decay + n, *norm = scan + n, *b = norm + n;
+    float *beta = save_replay ? rep.beta : b + rows * kHeads;
     float* conv = slot_.rings + index * 3 * kRing;
     {
         ScopedProf _p(kProfKdaProj, prompt, stream_);
@@ -566,22 +592,24 @@ void Session::kda(const Pass& p, const KdaWeights& w, int index, int rows) {
     }
     {
         ScopedProf _p(kProfKdaFront, prompt, stream_);
-        kda_front(q, k, v, f, b, w.q_conv, w.k_conv, w.v_conv, w.a_neg, w.dt_bias,
-                  conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta,
-                  rows, kHeads, kDim, !p.drafting, stream_, {p.slots, index});
+        if (p.tree) {
+            kda_front_tree(q, k, v, f, b, w.q_conv, w.k_conv, w.v_conv, w.a_neg, w.dt_bias,
+                           conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta,
+                           d_.d_tree->parent, rows, kHeads, kDim, stream_);
+        } else {
+            kda_front(q, k, v, f, b, w.q_conv, w.k_conv, w.v_conv, w.a_neg, w.dt_bias,
+                      conv, conv + kRing, conv + 2 * kRing, qt, kt, vt, decay, beta,
+                      rows, kHeads, kDim, !p.drafting, stream_, {p.slots, index});
+        }
     }
     {
         ScopedProf _p(kProfKdaScan, prompt, stream_);
         float* state = slot_.state + index * kState;
         // The anchor and masks form one causal sequence within this layer.
         if (p.drafting) kda_draft_scan(state, qt, kt, vt, decay, beta, scan, p.lora != nullptr, stream_);
+        else if (p.tree) kda_scan_tree(state, qt, kt, vt, decay, beta, scan, d_.tree_kda_states,
+                                       d_.d_tree->parent, rows, kHeads, kDim, kDim, stream_, d_.tree_save_mask);
         else kda_scan(state, qt, kt, vt, decay, beta, scan, rows, kHeads, kDim, kDim, stream_, {p.slots, index});
-    }
-    if (draft_on_ && !p.drafting && !prompt && rows > 1) {
-        auto& r = d_.kda_replay[index];
-        copy_device(r.raw, q, 3 * n * sizeof(float), stream_);
-        copy_device(r.front, qt, 4 * n * sizeof(float), stream_);
-        copy_device(r.beta, beta, rows * kHeads * sizeof(float), stream_);
     }
     {
         ScopedProf _p(kProfKdaNorm, prompt, stream_);
@@ -633,7 +661,8 @@ void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int p
     {
         ScopedProf _p(kProfMlaPrep, prompt, stream_);
         mla_prepare_kv_and_rope(q, kv, w.kv_norm, cache, scales, nope, rope, p.position,
-                                pos, context_, clean, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_, {p.slots, index});
+                                pos, context_, clean, kHeads, kRank, kDim, kRope, kEps, kTheta, kv_mode_, stream_,
+                                {p.slots, index}, p.tree ? d_.d_tree->depth : nullptr);
     }
     // Prefill keeps the query live for every chunk. Decode can reuse its space after absorption.
     float* value = prompt ? scratch : nope;
@@ -685,7 +714,8 @@ void Session::mla(const Pass& p, const MlaWeights& w, int index, int rows, int p
         {
             ScopedProf _p(kProfMlaAttend, false, stream_);
             mla_decode_attend(abs, rope, cache, scales, p.position, 0, context_, clean, kHeads, kRank, kRope,
-                              scale, kv_mode_, s_.attention, kSplits, latent, stream_, {p.slots, index});
+                              scale, kv_mode_, s_.attention, kSplits, latent, stream_, {p.slots, index},
+                              p.tree ? d_.d_tree->mask : nullptr);
         }
         {
             ScopedProf _p(kProfMlaProjV, false, stream_);
@@ -906,7 +936,7 @@ void Session::head(const Fp8Matrix& output, const float* h, int rows, float* log
     decode_product(wg::Format::F8, kHidden, {fp8_matrix(output, logits)}, rows);
 }
 
-void Session::forward(int rows, int pos, bool prompt, bool want_head, bool batch) {
+void Session::forward(int rows, int pos, bool prompt, bool want_head, bool batch, bool tree) {
     const bk::PdlScope pdl(!prompt, /*first_plain=*/true);
     g_prof.active = g_prof.enabled && (prompt || !m_.capture());
     if (draft_on_ && !prompt && rows > 1) copy_device(d_.state_snap, slot_.state, recurrent_bytes(), stream_);
@@ -914,9 +944,9 @@ void Session::forward(int rows, int pos, bool prompt, bool want_head, bool batch
         ScopedProf _p(kProfEmbed, prompt, stream_);
         bk::iq_embed_rows(kBf16, m_.weights().embedding, kHidden * sizeof(uint16_t), s_.tokens, rows, kHidden, s_.h, stream_);
     }
-    layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false, nullptr, batch ? s_.batch->rows : nullptr},
-           0, kLayers, rows, pos);
-    if (dflash2_on_) {
+    layers({s_.h, s_.xn, s_.out, s_.work, prompt ? nullptr : s_.position, prompt, false, nullptr,
+            batch ? s_.batch->rows : nullptr, tree}, 0, kLayers, rows, pos);
+    if (dflash2_on_ && !tree) {
         ScopedProf _p(kProfDf2Commit, prompt, stream_);
         if (prompt) df2_commit_prompt(rows, pos);
         else df2_commit_decode(rows);
@@ -954,6 +984,8 @@ model::Result Session::begin(const int32_t* tokens, int n, int64_t pos) {
     }
     if (m_.draft_kind() == DraftKind::Self) commit_history((int) pos);
     window_valid_ = false;
+    window_is_tree_ = false;
+    has_tree_ = false;
     window_T_ = 0;
     next_ = pos;
     head_rows_ = 0;
@@ -1017,16 +1049,17 @@ model::Result Session::launch(Step& s, const std::function<void()>& body) {
 
 core::HeadRows Session::head_rows() const {
     const int32_t* history = history_len_ ? static_cast<const int32_t*>(history_->base()) : nullptr;
-    return {s_.logits + head_offset_ * kVocab, stream_, history, history_len_};
+    return {s_.logits + head_offset_ * kVocab, stream_, history, history_len_, output_row_};
 }
 
 model::Result Session::prepare_decode(const model::DecodeRequest& r) {
     if (r.history_len < 0) return fail("negative sampling history length");
     if (auto result = begin(r.tokens, r.n_tokens, r.pos); !result.ok()) return result;
+    for (int t = 0; t < kWindow; ++t) output_row_[t] = t;
     cold_ = false;
     history_len_ = r.history ? r.history_len : 0;
     if (history_len_) {
-        const size_t bytes = (size_t) history_len_ * (r.row_tokens ? std::min(kWindow, r.n_tokens) : 1) * sizeof(int32_t);
+        const size_t bytes = (size_t) history_len_ * ((r.row_tokens || r.tree_accepted) ? std::min(kWindow, r.n_tokens) : 1) * sizeof(int32_t);
         if (!history_ || history_->capacity() < bytes) {
             try {
                 history_ = std::make_unique<core::DeviceArena>(bytes, m_.device());
@@ -1046,7 +1079,146 @@ model::Result Session::prepare_decode(const model::DecodeRequest& r) {
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    bool use_tree = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
+                    r.n_tokens <= h_dtree_->n_nodes && r.tokens != nullptr;
+    if (use_tree) {
+        for (int i = 0; i < r.n_tokens; ++i) {
+            if (r.tokens[i] != h_dtree_->tokens[i]) {
+                use_tree = false;
+                break;
+            }
+        }
+    }
+    has_tree_ = false;
+    window_is_tree_ = false;
     if (auto result = prepare_decode(r); !result.ok()) return result;
+    if (use_tree) {
+        const int T = r.n_tokens;
+        const int base = graph_logits_offset();
+        head_rows_ = T;
+        head_offset_ = base;
+        std::copy_n(r.tokens, T, stage_);
+        int32_t* pos = stage_ + kWindow;
+        *pos = (int32_t) r.pos;
+        uint32_t smask = 0;
+        for (int j = 1; j < T; ++j) {
+            const int par = h_dtree_->parent[j];
+            if (par >= 0 && par != j - 1) smask |= 1u << par;
+        }
+        auto* h_smask = reinterpret_cast<uint32_t*>(stage_ + 3 * kWindow);
+        *h_smask = smask;
+        if (cudaMemcpyAsync(s_.tokens, stage_, T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(s_.position, pos, sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(d_.tree_save_mask, h_smask, sizeof(uint32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return fail("decode input upload failed");
+        if (auto result = launch(tree_steps_[T], [&] { forward(T, 0, false, true, false, true); }); !result.ok())
+            return result;
+        int32_t* picks = stage_ + 2 * kWindow;
+        sampling_.row_offsets = d_.d_tree->depth;
+        sampling_.counter = r.sampling ? r.sampling->counter : 0;
+        if (history_len_) {
+            std::vector<int32_t> tree_history((size_t) T * history_len_);
+            std::copy_n(r.history, history_len_, tree_history.data());
+            for (int t = 1; t < T; ++t) {
+                const int32_t* par = tree_history.data() + (size_t) h_dtree_->parent[t] * history_len_;
+                int32_t* row = tree_history.data() + (size_t) t * history_len_;
+                std::copy_n(par + 1, history_len_ - 1, row);
+                row[history_len_ - 1] = h_dtree_->tokens[t];
+            }
+            if (cudaMemcpyAsync(history_->base(), tree_history.data(),
+                                (size_t) T * history_len_ * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return fail("tree sampling history upload failed");
+        }
+        const auto h = head_rows();
+        bk::sample_tokens(h.logits, T, kVocab, h.history, history_len_, sampling_, s_.pick, stream_);
+        const bool spec_tree = !sampling_.greedy && sampling_.temperature > 0.0f &&
+                               r.drawn_drafts && d_.d_tree_out != nullptr;
+        if (spec_tree) {
+            bk::tree_verify_sample(h.logits, kVocab, T, d_.d_tree, s_.pick,
+                                   sampling_.temperature, sampling_.seed, sampling_.counter, d_.d_tree_out, stream_);
+            if (cudaMemcpyAsync(h_tree_out_, d_.d_tree_out, sizeof(bk::TreeVerifyOut), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                return fail("tree verify copy failed");
+        }
+        if (!spec_tree && cudaMemcpyAsync(picks, s_.pick, T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            return fail("cannot read the sampled tokens");
+        if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("tree decode window failed");
+        int path[kWindow];
+        int32_t out_tok[kWindow];
+        int L = 0;
+        if (spec_tree) {
+            L = std::clamp((int) h_tree_out_->len, 1, T);
+            for (int k = 0; k < L; ++k) {
+                path[k] = h_tree_out_->path[k];
+                out_tok[k] = h_tree_out_->tokens[k];
+            }
+        } else {
+            int cur = 0;
+            while (L < T) {
+                path[L] = cur;
+                const int32_t tok = picks[cur];
+                out_tok[L] = tok;
+                ++L;
+                int child = -1;
+                for (int c = cur + 1; c < T; ++c) {
+                    if (h_dtree_->parent[c] == cur && h_dtree_->tokens[c] == tok) {
+                        child = c;
+                        break;
+                    }
+                }
+                if (child < 0) break;
+                cur = child;
+            }
+        }
+        bk::TreePath tp{};
+        tp.len = L;
+        bool need_compact = false;
+        for (int k = 0; k < L; ++k) {
+            tp.idx[k] = path[k];
+            need_compact = need_compact || (k > 0 && path[k] != k);
+        }
+        kda_replay_path(d_.state_snap, slot_.state, d_.kda_replay, T, tp, stream_);
+        if (cudaGetLastError() != cudaSuccess) return fail("cannot commit tree KDA path");
+        if (need_compact) {
+            bk::KvCompactPlan plan{};
+            const size_t rb = row_bytes(kv_mode_);
+            for (int ai = 0; ai < kMlaLayers; ++ai) {
+                const int idx = plan.n_planes++;
+                plan.ptr[idx] = slot_.kv[ai];
+                plan.stride[idx] = rb;
+                plan.bytes[idx] = (uint32_t) rb;
+                if (kv_mode_ == kKvModeFp8 && slot_.scales[ai]) {
+                    const int sidx = plan.n_planes++;
+                    plan.ptr[sidx] = reinterpret_cast<uint8_t*>(slot_.scales[ai]);
+                    plan.stride[sidx] = sizeof(float);
+                    plan.bytes[sidx] = sizeof(float);
+                }
+            }
+            bk::compact_tree_kv(plan, r.pos, tp, stream_);
+        }
+        {
+            ScopedProf _p(kProfDf2Commit, false, stream_);
+            df2_compact_taps_bf16(df2_.taps_bf16, g_.tap_width(), tp, stream_);
+            if (auto r = launch(df2_commit_steps_[L], [&] { df2_commit_decode(L); }); !r.ok()) return r;
+        }
+        if (r.logits && (cudaMemcpyAsync(r.logits, h.logits + (size_t) path[L - 1] * kVocab,
+                                         kVocab * sizeof(float), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                         cudaStreamSynchronize(stream_) != cudaSuccess))
+            return fail("cannot read accepted tree logits");
+        *r.tree_accepted = L - 1;
+        head_rows_ = L;
+        for (int k = 0; k < L; ++k) output_row_[k] = path[k];
+        if (r.row_tokens) std::copy_n(out_tok, L, r.row_tokens);
+        if (r.next_token) *r.next_token = out_tok[L - 1];
+        next_ = r.pos + L;
+        window_pos_ = (int) r.pos;
+        window_T_ = L;
+        last_tree_T_ = T;
+        last_tree_path_ = tp;
+        window_is_tree_ = true;
+        window_valid_ = true;
+        return {};
+    }
     // Graphs write at a fixed offset with room for the widest step. For a longer
     // scoring group, copy earlier slices immediately before the final step's rows.
     const int width = verify_width();
@@ -1114,6 +1286,11 @@ model::Result Session::settle(int keep) {
         if (keep == 0) {
             if (cudaMemcpyAsync(slot_.state, d_.state_snap, recurrent_bytes(), cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
                 return fail("cannot restore KDA snapshot");
+        } else if (window_is_tree_) {
+            bk::TreePath tp = last_tree_path_;
+            tp.len = keep;
+            kda_replay_path(d_.state_snap, slot_.state, d_.kda_replay, last_tree_T_, tp, stream_);
+            if (cudaGetLastError() != cudaSuccess) return fail("cannot replay kept tree KDA path");
         } else {
             kda_replay_prefix(d_.state_snap, slot_.state, d_.kda_replay, window_T_, keep, stream_);
             if (cudaGetLastError() != cudaSuccess) return fail("cannot replay kept KDA rows");
@@ -1122,6 +1299,7 @@ model::Result Session::settle(int keep) {
     next_ = window_pos_ + keep;
     if (m_.draft_kind() == DraftKind::Self) commit_history((int) next_);
     window_valid_ = false;
+    window_is_tree_ = false;
     return {};
 }
 
@@ -1163,6 +1341,8 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     if (n) token_hist_.assign(tokens, tokens + n);
     commit_history((int) n);
     window_valid_ = false;
+    window_is_tree_ = false;
+    has_tree_ = false;
     window_T_ = 0;
     return {};
 }
@@ -1285,6 +1465,14 @@ void Session::df2_draft_step() {
                      df2_.lp_scr, stream_);
     if (const auto* vocab_ids = m_.draft_vocab_ids())
         df2_remap_lp_ids(df2_.lp, g_.drafts(), g_.top_k, vocab_ids, stream_);
+    if (tree_on_) {
+        bk::candidate_tree(df2_.lp, bk::kLogprobStride, g_.top_k, df2_.sel_h, w.pred, w.succ, kDf2SelRank,
+                           &ctrl->anchor, g_.drafts(), spec_window_, d_.d_tree, stream_,
+                           w.unary_scale, w.correction_scale, df2_.sel_pairs);
+        if (cudaMemcpyAsync(h_dtree_, d_.d_tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            throw std::runtime_error("dflash2 tree transfer failed");
+        return;
+    }
     bk::candidate_path(df2_.lp, bk::kLogprobStride, g_.top_k, df2_.sel_h, w.pred, w.succ, kDf2SelRank,
                        &ctrl->anchor, g_.drafts(), df2_.result->ids, df2_.result->conf, bk::CandidateDraw{},
                        stream_, w.unary_scale, w.correction_scale, df2_.sel_pairs);
@@ -1309,6 +1497,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int) {
     if (anchor < 0 || anchor >= kVocab) return fail("draft anchor outside the vocabulary");
     // draft_begin accepts the entire preceding prefix even when the caller skipped decode_kept.
     window_valid_ = false;
+    window_is_tree_ = false;
+    has_tree_ = false;
     if (dflash2_on_) {
         ScopedProf _p(kProfDf2Draft, false, stream_);
         auto& ctrl = *df2_ctrl_host_;
@@ -1344,6 +1534,87 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     draft_pending_ = false;
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("draft window failed");
     if (max_n < 0 || (max_n && (!ids || !conf))) return fail("invalid draft output");
+    if (tree_on_) {
+        static const bool fixed = [] {
+            const char* e = std::getenv("BASALT_TREE_FIXED");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        static const float slope = [] {
+            const char* e = std::getenv("BASALT_TREE_SLOPE");
+            if (e && e[0]) {
+                char* end = nullptr;
+                const float v = std::strtof(e, &end);
+                if (end != e && std::isfinite(v) && v >= 0.0f) return v;
+            }
+            return 0.04f;
+        }();
+        static const int cap_t = [] {
+            const char* e = std::getenv("BASALT_TREE_MAX_T");
+            return (e && e[0]) ? std::atoi(e) : 15;
+        }();
+        static const bool use_buckets = [] {
+            const char* e = std::getenv("BASALT_TREE_BUCKETS");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        static const bool mla_t6 = [] {
+            const char* e = std::getenv("BASALT_MLA_T6");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        static const float mla_k = [] {
+            const char* e = std::getenv("BASALT_TREE_MLA_K");
+            if (e && e[0]) {
+                char* end = nullptr;
+                const float v = std::strtof(e, &end);
+                if (end != e && std::isfinite(v) && v >= 0.0f) return v;
+            }
+            return 0.35f;
+        }();
+        int max_nodes = std::min({h_dtree_->n_nodes, spec_window_, max_n + 1, kWindow});
+        if (cap_t >= 2 && cap_t < max_nodes) max_nodes = cap_t;
+        int best_T = max_nodes;
+        if (!fixed && max_nodes >= 2) {
+            const float pass_cost = mla_k * ((float) next_ / 32768.0f);
+            float reach[kWindow];
+            reach[0] = 1.0f;
+            float exp_len = 1.0f;
+            best_T = 2;
+            float best_score = -1.0f;
+            for (int t = 1; t < max_nodes; ++t) {
+                const int par = h_dtree_->parent[t];
+                const float ep = std::clamp(h_dtree_->edge_p[t], 0.0f, 1.0f);
+                reach[t] = (par >= 0 && par < t) ? reach[par] * ep : 0.0f;
+                exp_len += reach[t];
+                const int T = t + 1;
+                const int kv_passes = (T <= 4) ? 1
+                    : (mla_t6 && (T == 6 || T == 11 || T == 12 || T == 16)) ? (T + 5) / 6
+                    : (T + 4) / 5;
+                const float cost = 1.0f + slope * (float) (T - 1) + (float) (kv_passes - 1) * pass_cost;
+                const float score = exp_len / cost;
+                if (score > best_score) {
+                    best_score = score;
+                    best_T = T;
+                }
+            }
+            if (use_buckets) {
+                static constexpr int kBuckets[] = {2, 4, 6, 8, 10, 12, 15, 16};
+                int snapped = max_nodes;
+                for (int b : kBuckets) {
+                    if (b >= best_T) {
+                        snapped = std::min(b, max_nodes);
+                        break;
+                    }
+                }
+                best_T = std::max(2, snapped);
+            }
+        }
+        has_tree_ = best_T >= 2;
+        n = std::max(0, best_T - 1);
+        for (int i = 0; i < n; ++i) {
+            ids[i] = h_dtree_->tokens[i + 1];
+            conf[i] = i == 0 ? 2.0f : std::clamp(h_dtree_->edge_p[i + 1], 0.0f, 1.0f);
+        }
+        return {};
+    }
     n = std::min({dflash2_on_ ? g_.drafts() : kDraftBlock, spec_window_ - 1, max_n});
     std::copy_n(draft_output_host_->ids, n, ids);
     std::copy_n(draft_output_host_->conf, n, conf);
@@ -1358,7 +1629,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 
 model::Result Session::copy_logits(int row, float* out) {
     if (!out || row < 0 || row >= head_rows_) return fail("no logits for that row");
-    if (cudaMemcpy(out, head_rows().logits + row * kVocab, kVocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaMemcpy(out, head_rows().logits + (size_t) output_row_[row] * kVocab, kVocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return fail("logit copy failed");
     return {};
 }
@@ -1399,6 +1670,8 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
         df2_graph_min_pos_ = df2_min_pos_;
     } else if (draft_on_) commit_history((int) pos);
     window_valid_ = false;
+    window_is_tree_ = false;
+    has_tree_ = false;
     window_T_ = 0;
     next_ = pos;
     head_rows_ = 0;

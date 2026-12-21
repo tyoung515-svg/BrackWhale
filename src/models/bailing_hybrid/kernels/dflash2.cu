@@ -60,6 +60,16 @@ __global__ void remap_lp_ids_kernel(float* lp_rows, const int32_t* vocab_ids) {
     remap_lp_id(lp_rows, vocab_ids, blockIdx.x, threadIdx.x);
 }
 
+__global__ void compact_taps_kernel(uint16_t* taps, int stride, bk::TreePath path) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= stride) return;
+    // path.idx[k] >= k strictly for all k, so sequential ascending copy per column is race-free.
+    for (int k = 1; k < path.len; ++k) {
+        const int src = path.idx[k];
+        if (src != k) taps[(size_t) k * stride + col] = taps[(size_t) src * stride + col];
+    }
+}
+
 }  // namespace
 
 void df2_capture_tap_bf16(const float* h, uint16_t* taps_bf16, int rows, int slot, int stride, cudaStream_t s) {
@@ -84,6 +94,14 @@ void df2_init_block(const uint16_t* embedding, const int32_t* anchor_dev, const 
 void df2_remap_lp_ids(float* lp_rows, int rows, int top, const int32_t* vocab_ids, cudaStream_t s) {
     if (!vocab_ids || rows <= 0 || top <= 0 || top > bk::kLogprobMaxTop) return;
     bk::launch_pdl(remap_lp_ids_kernel, dim3(rows), dim3(top), 0, s, lp_rows, vocab_ids);
+}
+
+void df2_compact_taps_bf16(uint16_t* taps_bf16, int stride, bk::TreePath path, cudaStream_t s) {
+    if (stride <= 0 || path.len <= 1) return;
+    bool need = false;
+    for (int k = 1; k < path.len; ++k) need = need || (path.idx[k] != k);
+    if (!need) return;
+    compact_taps_kernel<<<(stride + kThreads - 1) / kThreads, kThreads, 0, s>>>(taps_bf16, stride, path);
 }
 
 }  // namespace basalt::models::bailing_hybrid

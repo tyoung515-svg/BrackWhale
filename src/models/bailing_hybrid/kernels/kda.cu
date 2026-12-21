@@ -39,6 +39,17 @@ struct Conv {
         return sum * sigmoid(sum);
     }
 
+    __device__ float apply_tree_idx(const int (&idx)[4], int c, int width) const {
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float val = idx[i] >= 0 ? x[(size_t) idx[i] * width + c]
+                                          : (ring ? ring[(size_t) (3 + idx[i]) * width + c] : 0.f);
+            sum = fmaf(taps[4 * c + i], val, sum);
+        }
+        return sum * sigmoid(sum);
+    }
+
     __device__ void advance(int T, int c, int width) const {
         if (!ring) return;
         // Oldest first, so a short window reads each carried sample before overwriting it.
@@ -323,6 +334,192 @@ __device__ void replay_prefix(const float* snapshot, float* state, const KdaRepl
     scan_rows<kDraftBlock, ScanMode::Replay>(a, head, block, s, snapshot + layer * matrix);
 }
 
+__global__ void front_tree_kernel(Front a, const int32_t* parent) {
+    const int t = blockIdx.x, head = blockIdx.y;
+    const int d = threadIdx.x, c = head * a.dim + d, width = a.heads * a.dim;
+    __shared__ float2 sums[kDim / 32];
+    int idx[4];
+    int cur = t, ring_slot = -1;
+#pragma unroll
+    for (int i = 3; i >= 0; --i) {
+        if (cur >= 0) {
+            idx[i] = cur;
+            cur = parent[cur];
+        } else {
+            idx[i] = ring_slot--;
+        }
+    }
+    const size_t i = (size_t) t * width + c, row = (size_t) t * a.heads + head;
+    const float q = d < a.dim ? a.q.apply_tree_idx(idx, c, width) : 0.f;
+    const float k = d < a.dim ? a.k.apply_tree_idx(idx, c, width) : 0.f;
+    if (d < a.dim) {
+        a.v.out[i] = a.v.apply_tree_idx(idx, c, width);
+        a.g[i] = expf(-5.f * sigmoid(-a.a_neg[head] * (a.f[i] + a.dt_bias[c])));
+        if (d == 0) a.beta[row] = sigmoid(a.b[row]);
+    }
+    const float sq = warp_sum(q * q), sk = warp_sum(k * k);
+    if ((d & 31) == 0) sums[d >> 5] = make_float2(sq, sk);
+    __syncthreads();
+    float nq = 0.f, nk = 0.f;
+#pragma unroll
+    for (int j = 0; j < kDim / 32; ++j) {
+        nq += sums[j].x;
+        nk += sums[j].y;
+    }
+    if (d < a.dim) {
+        a.q.out[i] = q * rsqrtf(nq + 1.e-6f) * rsqrtf((float) a.dim);
+        a.k.out[i] = k * rsqrtf(nk + 1.e-6f);
+    }
+}
+
+__global__ void scan_tree_kernel(Scan a, const float* initial, float* tree_states, const int32_t* parent,
+                                 const uint32_t* save_mask) {
+    __shared__ ScanStorage<1> s;
+    constexpr int N = kDim / 32;
+    const int head = blockIdx.x, block = blockIdx.y;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int v0 = (block * kWarps + warp) * kRowsPerWarp;
+    const size_t state_stride = (size_t) a.heads * a.dv * a.dk;
+    const uint32_t smask = save_mask ? *save_mask : ~0u;
+    float h[kRowsPerWarp][N];
+    for (int t = 0; t < a.T; ++t) {
+        const int par = t == 0 ? -1 : parent[t];
+        if (t == 0 || par != t - 1) {
+            const float* src_state = par < 0 ? initial : tree_states + (size_t) par * state_stride;
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                if (v0 + r >= a.dv) continue;
+                const size_t base = ((size_t) head * a.dv + v0 + r) * a.dk;
+                Channels& row = s.state[warp][r];
+                row.load(src_state + base, lane, a.dk);
+                __syncwarp();
+#pragma unroll
+                for (int j = 0; j < N; ++j) h[r][j] = row.x[j * 32 + lane];
+            }
+        }
+        const size_t row_idx = (size_t) t * a.heads + head;
+        const size_t kbase = row_idx * a.dk, vbase = row_idx * a.dv + v0;
+        float q[N], k[N], g[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const int d = j * 32 + lane;
+            q[j] = d < a.dk ? a.q[kbase + d] : 0.f;
+            k[j] = d < a.dk ? a.k[kbase + d] : 0.f;
+            g[j] = d < a.dk ? a.g[kbase + d] : 0.f;
+        }
+        const float beta = a.beta[row_idx];
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) {
+            if (v0 + r >= a.dv) continue;
+            float pred = 0.f;
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                h[r][j] *= g[j];
+                pred = fmaf(h[r][j], k[j], pred);
+            }
+            const float value = a.v[vbase + r];
+            const float u = beta * (value - warp_sum(pred));
+            float y = 0.f;
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                h[r][j] = fmaf(u, k[j], h[r][j]);
+                y = fmaf(h[r][j], q[j], y);
+            }
+            y = warp_sum(y);
+            if (lane == 0) a.out[vbase + r] = y;
+        }
+        if (t + 1 < a.T && (smask & (1u << t)) != 0u) {
+            float* dst_state = tree_states + (size_t) t * state_stride;
+#pragma unroll
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                if (v0 + r >= a.dv) continue;
+                const size_t base = ((size_t) head * a.dv + v0 + r) * a.dk;
+                Channels& row = s.state[warp][r];
+#pragma unroll
+                for (int j = 0; j < N; ++j) row.x[j * 32 + lane] = h[r][j];
+                __syncwarp();
+                row.store(dst_state + base, lane, a.dk);
+            }
+        }
+    }
+}
+
+__global__ void replay_path_kernel(const float* snapshot, float* state, const KdaReplay* replay, int rows,
+                                   basalt::kernels::TreePath path) {
+    __shared__ ScanStorage<1> s;
+    const int layer = blockIdx.z, head = blockIdx.x, block = blockIdx.y;
+    const int keep = path.len;
+    const KdaReplay& r = replay[layer];
+    constexpr int matrix = kInner * kDim;
+    const int stride = rows * kInner;
+    if (block == kDim / (kWarps * kRowsPerWarp)) {
+        const int c = head * kDim + threadIdx.x;
+        const int rings = kKdaLayers * matrix + layer * 9 * kInner + c;
+#pragma unroll
+        for (int j = 0; j < 9; ++j) {
+            const int t = keep + j % 3 - 3;
+            state[rings + j * kInner] = t < 0 ? snapshot[rings + (j + keep) * kInner]
+                                              : r.raw[(j / 3) * stride + path.idx[t] * kInner + c];
+        }
+        return;
+    }
+    constexpr int N = kDim / 32;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int v0 = (block * kWarps + warp) * kRowsPerWarp;
+    float h[kRowsPerWarp][N];
+    const float* init = snapshot + layer * matrix;
+    float* dst = state + layer * matrix;
+#pragma unroll
+    for (int rr = 0; rr < kRowsPerWarp; ++rr) {
+        if (v0 + rr >= kDim) continue;
+        const size_t base = ((size_t) head * kDim + v0 + rr) * kDim;
+        Channels& row = s.state[warp][rr];
+        row.load(init + base, lane, kDim);
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < N; ++j) h[rr][j] = row.x[j * 32 + lane];
+    }
+    for (int step = 0; step < keep; ++step) {
+        const int src_t = path.idx[step];
+        const size_t row_idx = (size_t) src_t * kHeads + head;
+        const size_t kbase = row_idx * kDim, vbase = row_idx * kDim + v0;
+        const float* k_ptr = r.front + stride + kbase;
+        const float* v_ptr = r.front + 2 * stride + vbase;
+        const float* g_ptr = r.front + 3 * stride + kbase;
+        const float beta = r.beta[row_idx];
+        float k[N], g[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const int d = j * 32 + lane;
+            k[j] = k_ptr[d];
+            g[j] = g_ptr[d];
+        }
+#pragma unroll
+        for (int rr = 0; rr < kRowsPerWarp; ++rr) {
+            if (v0 + rr >= kDim) continue;
+            float pred = 0.f;
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                h[rr][j] *= g[j];
+                pred = fmaf(h[rr][j], k[j], pred);
+            }
+            const float u = beta * (v_ptr[rr] - warp_sum(pred));
+#pragma unroll
+            for (int j = 0; j < N; ++j) h[rr][j] = fmaf(u, k[j], h[rr][j]);
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < kRowsPerWarp; ++rr) {
+        if (v0 + rr >= kDim) continue;
+        const size_t base = ((size_t) head * kDim + v0 + rr) * kDim;
+        Channels& row = s.state[warp][rr];
+#pragma unroll
+        for (int j = 0; j < N; ++j) row.x[j * 32 + lane] = h[rr][j];
+        __syncwarp();
+        row.store(dst + base, lane, kDim);
+    }
+}
+
 __global__ void replay_kernel(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep) {
     __shared__ ScanStorage<kDraftBlock> s;
     replay_prefix(snapshot, state, replay[blockIdx.z], rows, keep, blockIdx.z, blockIdx.x, blockIdx.y, s);
@@ -365,10 +562,41 @@ void kda_front(const float* q_in, const float* k_in, const float* v_in, const fl
     else front_kernel<<<dim3(T > 3 ? T - 2 : 1, n_heads), kDim, 0, (cudaStream_t) stream>>>(a);
 }
 
+void kda_front_tree(const float* q_in, const float* k_in, const float* v_in, const float* f_in, const float* b_in,
+                    const float* q_conv, const float* k_conv, const float* v_conv, const float* a_neg,
+                    const float* dt_bias, const float* conv_q, const float* conv_k, const float* conv_v,
+                    float* q_out, float* k_out, float* v_out, float* g_out, float* beta_out,
+                    const int32_t* parent, int T, int n_heads, int head_dim, void* stream) {
+    if (T <= 0 || n_heads <= 0 || head_dim <= 0 || head_dim > kDim) return;
+    const Front a{{q_in, q_conv, const_cast<float*>(conv_q), q_out},
+                  {k_in, k_conv, const_cast<float*>(conv_k), k_out},
+                  {v_in, v_conv, const_cast<float*>(conv_v), v_out},
+                  f_in, b_in, a_neg, dt_bias, g_out, beta_out, T, n_heads, head_dim, 0};
+    front_tree_kernel<<<dim3(T, n_heads), kDim, 0, (cudaStream_t) stream>>>(a, parent);
+}
+
 void kda_replay_prefix(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep, void* stream) {
     static_assert(kWarps * 32 == kDim);
     const dim3 grid(kHeads, kDim / (kWarps * kRowsPerWarp) + 1, kKdaLayers);
     replay_kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(snapshot, state, replay, rows, keep);
+}
+
+void kda_replay_path(const float* snapshot, float* state, const KdaReplay* replay, int rows,
+                     basalt::kernels::TreePath path, void* stream) {
+    static_assert(kWarps * 32 == kDim);
+    if (path.len <= 0) return;
+    const dim3 grid(kHeads, kDim / (kWarps * kRowsPerWarp) + 1, kKdaLayers);
+    replay_path_kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(snapshot, state, replay, rows, path);
+}
+
+void kda_scan_tree(const float* state, const float* q, const float* k, const float* v, const float* g,
+                   const float* beta, float* out, float* tree_states, const int32_t* parent,
+                   int T, int n_heads, int dk, int dv, void* stream, const uint32_t* save_mask) {
+    if (T <= 0 || n_heads <= 0 || dk <= 0 || dk > kDim || dv <= 0) return;
+    constexpr int tile = kWarps * kRowsPerWarp;
+    const Scan a{nullptr, q, k, v, g, beta, out, T, n_heads, dk, dv};
+    const dim3 grid(n_heads, (dv + tile - 1) / tile);
+    scan_tree_kernel<<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(a, state, tree_states, parent, save_mask);
 }
 
 void kda_scan(float* state, const float* q, const float* k, const float* v, const float* g, const float* beta,

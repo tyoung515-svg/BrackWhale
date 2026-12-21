@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/bailing_hybrid/kernels/slots.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 
 #include <cstdint>
 
@@ -46,6 +47,30 @@ void kda_front(const float* q_in,
                int update_ring,
                void* stream, SlotBatch batch = {});
 
+void kda_front_tree(const float* q_in,
+                    const float* k_in,
+                    const float* v_in,
+                    const float* f_in,
+                    const float* b_in,
+                    const float* q_conv,
+                    const float* k_conv,
+                    const float* v_conv,
+                    const float* a_neg,
+                    const float* dt_bias,
+                    const float* conv_q,
+                    const float* conv_k,
+                    const float* conv_v,
+                    float* q_out,
+                    float* k_out,
+                    float* v_out,
+                    float* g_out,
+                    float* beta_out,
+                    const int32_t* parent,
+                    int T,
+                    int n_heads,
+                    int head_dim,
+                    void* stream);
+
 struct KdaReplay {
     float raw[3 * kDecodeMax * kInner];    // q, k, v at the actual window width
     float front[4 * kDecodeMax * kInner];  // convolved q, k, v and decay
@@ -59,6 +84,28 @@ void kda_draft_scan(const float* state, const float* q, const float* k, const fl
 /// Restore all layers from the pre-window snapshot and apply 0 < keep < rows saved tokens.
 /// Both state buffers contain the convolution rings after the recurrent matrices.
 void kda_replay_prefix(const float* snapshot, float* state, const KdaReplay* replay, int rows, int keep, void* stream);
+
+/// Restore all layers from the pre-window snapshot and replay the accepted tree path.
+void kda_replay_path(const float* snapshot, float* state, const KdaReplay* replay, int rows,
+                     basalt::kernels::TreePath path, void* stream);
+
+/// Tree-aware KDA delta-rule recurrence scan. Saves each node's post-update state into
+/// tree_states [T][n_heads][dv][dk] without modifying the committed live `state`.
+void kda_scan_tree(const float* state,
+                   const float* q,
+                   const float* k,
+                   const float* v,
+                   const float* g,
+                   const float* beta,
+                   float* out,
+                   float* tree_states,
+                   const int32_t* parent,
+                   int T,
+                   int n_heads,
+                   int dk,
+                   int dv,
+                   void* stream,
+                   const uint32_t* save_mask = nullptr);
 
 /// KDA delta-rule recurrence scan (per head, state [n_heads][dv][dk] FP32):
 ///   h <- h .* g[t, h, :]

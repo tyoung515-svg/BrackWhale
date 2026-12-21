@@ -323,8 +323,9 @@ void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& 
 template<int TY, int KH, int KF>
 void layout_gate_up_by_pairs(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                              cudaStream_t s) {
+    constexpr int small_end = (TY == xt::kNvfp4 && KH == kHiddenSmall && KF == kFf) ? (kLSmall + 1) : kLSmall;
     if (p.pairs < kLNarrow) layout_gate_up_one<TY, KH, KF, LNarrow<TY, KH>>(L, n_expert, p, xh, h, s);
-    else if (p.pairs < kLSmall) layout_gate_up_one<TY, KH, KF, LSmallGu<TY, KH>>(L, n_expert, p, xh, h, s);
+    else if (p.pairs < small_end) layout_gate_up_one<TY, KH, KF, LSmallGu<TY, KH>>(L, n_expert, p, xh, h, s);
     else if (p.pairs < kLWide) layout_gate_up_one<TY, KH, KF, LMid<TY, KH>>(L, n_expert, p, xh, h, s);
     else layout_gate_up_one<TY, KH, KF, LWide<TY, KH>>(L, n_expert, p, xh, h, s);
 }
@@ -332,10 +333,11 @@ void layout_gate_up_by_pairs(const NativeExpertLayout& L, int n_expert, const Ti
 template<int TY, int KH, int KF>
 void layout_down_by_pairs(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y,
                           cudaStream_t s) {
+    constexpr int small_end = (TY == xt::kNvfp4 && KH == kHiddenSmall && KF == kFf) ? (kLSmall + 1) : kLSmall;
     if (p.pairs < kLNarrow) {   // the NVFP4 down's small shape is the narrow one
         if (TY == xt::kNvfp4) layout_down_one<TY, KH, KF, LSmall<TY, KF>>(L, n_expert, p, h, y, s);
         else layout_down_one<TY, KH, KF, LNarrow<TY, KF>>(L, n_expert, p, h, y, s);
-    } else if (p.pairs < kLSmall) {
+    } else if (p.pairs < small_end) {
         layout_down_one<TY, KH, KF, LSmall<TY, KF>>(L, n_expert, p, h, y, s);
     } else if (p.pairs < kLWide) {
         layout_down_one<TY, KH, KF, LMid<TY, KF>>(L, n_expert, p, h, y, s);
@@ -432,7 +434,7 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
 
 void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, uint16_t* xh, uint16_t* h, float* y, void* stream) {
     TilePlan w = p;
-    for (const int pairs : {1, kLNarrow, kLSmall, kLWide}) {
+    for (const int pairs : {1, kLNarrow, kLSmall + 1, kLWide}) {
         w.pairs = pairs;
         gate_up_layout(L, n_expert, w, xh, h, stream);
         down_layout(L, n_expert, w, h, y, stream);

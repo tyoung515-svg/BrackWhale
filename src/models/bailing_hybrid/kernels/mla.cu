@@ -11,6 +11,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace basalt::models::bailing_hybrid {
@@ -87,6 +89,7 @@ struct Prepare {
     int heads, rank, nq, nr;
     float eps, theta;
     int mode;
+    const int32_t* tree_depth = nullptr;
 };
 
 __device__ void rotate(const float* x, float* dst, int i, int n, int pos, float theta) {
@@ -141,15 +144,17 @@ __device__ void pack_nvfp4(Nvfp4Row& row, const float* values, int i) {
 
 template<bool Draft>
 __device__ void prepare(Prepare a, int t, int h, float* latent, float* key) {
-    const int i = threadIdx.x, pos = a.pos.at(t + int(Draft));
-    if (!Draft && (pos < 0 || pos >= a.pos.capacity)) return;
+    const int i = threadIdx.x;
+    const int cell = a.pos.at(t + int(Draft));
+    const int rpos = (!Draft && a.tree_depth) ? a.pos.at(a.tree_depth[t]) : cell;
+    if (!Draft && (cell < 0 || cell >= a.pos.capacity)) return;
     if (h < a.heads) {
         if (!a.nope && !a.rope) return;
         const size_t row = (size_t) t * a.heads + h;
         const float* q = a.q + row * (a.nq + a.nr);
         if (a.nope)
             for (int d = i; d < a.nq; d += kPrepThreads) a.nope[row * a.nq + d] = q[d];
-        if (a.rope && i < a.nr / 2) rotate(q + a.nq, a.rope + row * a.nr, i, a.nr, pos, a.theta);
+        if (a.rope && i < a.nr / 2) rotate(q + a.nq, a.rope + row * a.nr, i, a.nr, rpos, a.theta);
         return;
     }
 
@@ -162,12 +167,12 @@ __device__ void prepare(Prepare a, int t, int h, float* latent, float* key) {
     float* norm = Draft ? latent + (size_t) t * a.rank : values;
     float* rope = Draft ? key + (size_t) t * a.nr : values + a.rank;
     for (int d = i; d < a.rank; d += kPrepThreads) norm[d] = kv[d] * inv * a.w[d];
-    if (i < a.nr / 2) rotate(kv + a.rank, rope, i, a.nr, pos, a.theta);
+    if (i < a.nr / 2) rotate(kv + a.rank, rope, i, a.nr, rpos, a.theta);
     if constexpr (Draft) return;
     __syncthreads();
 
     if (a.mode == kKvModeNvfp4) {
-        pack_nvfp4(static_cast<Nvfp4Row*>(a.cache)[pos], values, i);
+        pack_nvfp4(static_cast<Nvfp4Row*>(a.cache)[cell], values, i);
         return;
     }
     float scale = 1.f;
@@ -175,10 +180,10 @@ __device__ void prepare(Prepare a, int t, int h, float* latent, float* key) {
         float peak = 0.f;
         for (int d = i; d < width; d += kPrepThreads) peak = fmaxf(peak, fabsf(values[d]));
         scale = reduce_block<true>(peak) / 448.f;
-        if (i == 0) a.scales[pos] = scale;
+        if (i == 0) a.scales[cell] = scale;
     }
     for (int d = i; d < width; d += kPrepThreads) {
-        const size_t dst = (size_t) pos * width + d;
+        const size_t dst = (size_t) cell * width + d;
         if (a.mode == kKvModeFp8) {
             const float v = scale > 0.f ? values[d] / scale : 0.f;
             static_cast<__nv_fp8_e4m3*>(a.cache)[dst] = __nv_fp8_e4m3(v);
@@ -273,6 +278,7 @@ struct Attention {
     float scale;
     float* out;
     bool fixed_prefix = false;
+    const uint32_t* tree_mask = nullptr;
 };
 
 struct Partials {
@@ -588,7 +594,7 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
         if (active) {
             float dot[keys / 8][4] = {};
             // Limit live fragments alongside the full stripe of accumulators.
-#pragma unroll (Tokens == 5 ? 1 : kSlice / 16)
+#pragma unroll (Tokens >= 5 ? 1 : kSlice / 16)
             for (int j = 0; j < kSlice / 16; ++j) {
                 const uint4 v = j < shared ? shared_q[j][tid] : q[j - shared];
                 const uint32_t frag[4] = {v.x, v.y, v.z, v.w};
@@ -618,13 +624,18 @@ __device__ void absorbed(Attention a, int t0, int T, int h0, TileStorage<Tokens>
             for (int i = 0; i < kHeads / warps; ++i) {
                 const int h = w * (kHeads / warps) + i;
                 const int col = lane ^ ((h & 3) * 8);
-                const bool valid = base + lane < end;
+                const int kpos = base + lane;
+                bool valid = kpos < end;
+                if (valid && a.tree_mask) {
+                    const int pos0 = a.pos.at(0);
+                    if (kpos >= pos0) valid = ((a.tree_mask[t] >> (kpos - pos0)) & 1u) != 0;
+                }
                 const auto& scores = s.scores[token];
                 const float dot0 = scores[0][h][col] + scores[1][h][col];
                 const float dot1 = scores[2][h][col] + scores[3][h][col];
                 const float score = valid ? (dot0 + dot1) * a.scale : -INFINITY;
                 const float next = fmaxf(m[i], multi ? score_max(score) : warp_max(score));
-                const float rescale = expf(m[i] - next);
+                const float rescale = isfinite(next) && isfinite(m[i]) ? expf(m[i] - next) : 0.f;
                 const float weight = valid ? expf(score - next) : 0.f;
                 const float sum = warp_sum(weight);
                 m[i] = next;
@@ -754,10 +765,15 @@ void launch_decode_group(Attention a, Partials p, int T, int mode, float* m, flo
 
 void launch_decode(Attention a, int T, int mode, float* values, int splits, float* m, float* l, cudaStream_t stream,
                    SlotBatch batch = {}) {
+    static const bool mla_t6 = [] {
+        const char* e = std::getenv("BASALT_MLA_T6");
+        return e && std::strcmp(e, "1") == 0;
+    }();
     const Partials p{values, values + (size_t) T * a.heads * splits * kRank, splits};
     // Only consecutive queries of the same conversation may share a KV tile.
     if (T == 1 || batch.rows) launch_decode_group<1>(a, p, T, mode, m, l, stream, batch);
     else if (T <= kQTokens) launch_decode_group<kQTokens>(a, p, T, mode, m, l, stream);
+    else if (mla_t6 && (T == 6 || T == 11 || T == 12 || T == 16)) launch_decode_group<6>(a, p, T, mode, m, l, stream);
     else launch_decode_group<5>(a, p, T, mode, m, l, stream);
 }
 
@@ -1073,12 +1089,13 @@ void check_width(int rank, int rope) {
 void mla_prepare_kv_and_rope(const float* q_raw, const float* kv_raw, const float* kv_norm_w, void* kv_cache,
                              float* kv_scales, float* q_nope_out, float* q_rope_out, const int32_t* pos0_dev,
                              int pos0_host, int max_ctx, int T, int n_heads, int kv_rank, int nope_dim, int rope_dim,
-                             float eps, float rope_theta, int kv_mode, void* stream, SlotBatch batch) {
+                             float eps, float rope_theta, int kv_mode, void* stream, SlotBatch batch,
+                             const int32_t* tree_depth) {
     check_mode(kv_mode);
     if (T <= 0 || n_heads <= 0) return;
     check_width(kv_rank, rope_dim);
     const Prepare a{q_raw, kv_raw, kv_norm_w, kv_cache, kv_scales, q_nope_out, q_rope_out, {pos0_dev, pos0_host, max_ctx},
-                    n_heads, kv_rank, nope_dim, rope_dim, eps, rope_theta, kv_mode};
+                    n_heads, kv_rank, nope_dim, rope_dim, eps, rope_theta, kv_mode, batch.rows ? nullptr : tree_depth};
     const dim3 grid(T, n_heads + 1);
     if (batch.rows) slot_prepare_kernel<<<grid, kPrepThreads, 0, (cudaStream_t) stream>>>(a, batch);
     else prepare_kernel<<<grid, kPrepThreads, 0, (cudaStream_t) stream>>>(a);
@@ -1123,12 +1140,13 @@ std::size_t mla_decode_workspace_bytes(int max_T, int n_heads, int kv_rank, int 
 void mla_decode_attend(const float* q_abs, const float* q_rope, const void* kv_cache, const float* kv_scales,
                        const int32_t* pos0_dev, int pos0_host, int max_ctx, int T, int n_heads, int kv_rank,
                        int rope_dim, float scale, int kv_mode, void* work, int max_splits, float* o_lat, void* stream,
-                       SlotBatch batch) {
+                       SlotBatch batch, const uint32_t* tree_mask) {
     check_mode(kv_mode);
     if (T <= 0 || n_heads <= 0) return;
     check_width(kv_rank, rope_dim);
     if (!work || max_splits <= 0) throw std::invalid_argument("MLA decode requires split workspace");
-    const Attention a{q_abs, q_rope, kv_cache, kv_scales, {pos0_dev, pos0_host, max_ctx}, n_heads, scale, o_lat};
+    const Attention a{q_abs, q_rope, kv_cache, kv_scales, {pos0_dev, pos0_host, max_ctx}, n_heads, scale, o_lat, false,
+                      batch.rows ? nullptr : tree_mask};
     launch_decode(a, T, kv_mode, static_cast<float*>(work), max_splits, nullptr, nullptr, (cudaStream_t) stream, batch);
 }
 

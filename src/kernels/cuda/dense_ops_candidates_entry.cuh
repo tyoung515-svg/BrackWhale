@@ -224,9 +224,10 @@ constexpr int kTreeWarps = 8;
 __device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
     return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
 }
-__global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
+__global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     const float* __restrict__ lp_rows, int stride, int top, const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
-    DraftTree* __restrict__ out, const float* __restrict__ u_scale, const float* __restrict__ c_scale, float* __restrict__ pairs) {
+    DraftTree* __restrict__ out, const float* __restrict__ u_scale, const float* __restrict__ c_scale,
+    const float* __restrict__ pairs) {
     pdl_wait();
     __shared__ float pool[32 * 64];
     __shared__ float rb_score[32];
@@ -237,15 +238,38 @@ __global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
     __shared__ int32_t node_par[32];
     __shared__ int32_t node_dep[32];
     __shared__ int32_t node_k[32];   // a node's candidate in its row (the anchor's: 0)
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int lane = threadIdx.x & 31;
     const int32_t a0 = *anchor;
-    const int rows = max_depth > 0 ? 1 + (max_depth - 1) * top : 0;
-    for (int rw = warp; rw < rows; rw += kTreeWarps) {
-        const int p = rw == 0 ? 0 : 1 + (rw - 1) / top, kp = rw == 0 ? 0 : (rw - 1) % top;
+
+    // row n's best entry into rb_score[n], rb_k[n] (-1: none)
+    const auto row_best = [&](int n) {
+        float b = -INFINITY;
+        int bk = -1;
+        for (int k = lane; k < top; k += 32)
+            if (pool[n * top + k] > b) b = pool[n * top + k], bk = k;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, b, o);
+            const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
+            if (ok >= 0 && (ob > b || (ob == b && (bk < 0 || ok < bk)))) b = ob, bk = ok;
+        }
+        if (lane == 0) rb_score[n] = b, rb_k[n] = bk;
+        __syncwarp();
+    };
+    // Lazily normalize and expand only the rows actually popped by the best-first walk (<= n_nodes),
+    // preserving the exact tree_edge rounding and candidate-order LSE sum.
+    const auto expand = [&](int n) {
+        const int p = node_dep[n];
+        const int kp = node_k[n];
         const int32_t prev = p == 0 ? a0 : __float_as_int(lp_rows[(size_t) (p - 1) * stride + 2 + 2 * kp]);
-        if (p > 0 && prev < 0) continue;   // no node there
+        if (p > 0 && prev < 0) {
+            for (int k = lane; k < top; k += 32) pool[n * top + k] = -INFINITY;
+            __syncwarp();
+            row_best(n);
+            return;
+        }
         const float* row = lp_rows + (size_t) p * stride;
-        float* pr = pairs + ((size_t) p * top + kp) * top;
+        const float* pr = pairs + ((size_t) p * top + kp) * top;
         const float us = u_scale ? u_scale[p] : 1.0f;
         const float cs = c_scale ? c_scale[p] : 1.0f;
         float e[2], m = -INFINITY;
@@ -273,32 +297,8 @@ __global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int k = lane + 32 * j;
-            if (k < top) pr[k] = isfinite(e[j]) ? e[j] - lse : -INFINITY;
+            if (k < top) pool[n * top + k] = isfinite(e[j]) ? (node_score[n] + (e[j] - lse)) : -INFINITY;
         }
-    }
-    __syncthreads();
-    if (warp != 0) return;
-
-    // row n's best entry into rb_score[n], rb_k[n] (-1: none)
-    const auto row_best = [&](int n) {
-        float b = -INFINITY;
-        int bk = -1;
-        for (int k = lane; k < top; k += 32)
-            if (pool[n * top + k] > b) b = pool[n * top + k], bk = k;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, b, o);
-            const int ok = __shfl_xor_sync(0xffffffffu, bk, o);
-            if (ok >= 0 && (ob > b || (ob == b && (bk < 0 || ok < bk)))) b = ob, bk = ok;
-        }
-        if (lane == 0) rb_score[n] = b, rb_k[n] = bk;
-        __syncwarp();
-    };
-    // node n's children into its pool row, when it has them
-    const auto expand = [&](int n) {
-        const int p = node_dep[n];
-        const float* nr = pairs + ((size_t) p * top + node_k[n]) * top;
-        for (int k = lane; k < top; k += 32) pool[n * top + k] = node_score[n] + nr[k];
         __syncwarp();
         row_best(n);
     };
@@ -374,7 +374,7 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     if (pairs != nullptr && max_depth > 0 && max_depth <= 65535) {   // the depths are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel, dim3((unsigned) top, (unsigned) max_depth), dim3((unsigned) (std::min(top, 32) * 32)), 0,
                    st, lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, SelectorRows{});
-        launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(kTreeWarps * 32), 0, st, lp_rows, stride, top, anchor, max_depth,
+        launch_pdl(candidate_tree_pairs_kernel, dim3(1), dim3(32), 0, st, lp_rows, stride, top, anchor, max_depth,
                    n_nodes, out, u_scale, c_scale, pairs);
     } else {
         candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor,

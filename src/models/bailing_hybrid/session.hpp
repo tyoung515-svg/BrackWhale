@@ -5,6 +5,7 @@
 #include "models/bailing_hybrid/model.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
@@ -152,6 +153,10 @@ private:
         DraftOutput* result;
         float* route_weights;
         float* logits;  // disjoint from all target rows, including retained scoring windows
+        float* tree_kda_states;
+        uint32_t* tree_save_mask;
+        basalt::kernels::DraftTree* d_tree;
+        basalt::kernels::TreeVerifyOut* d_tree_out;
         size_t layout(core::DeviceArena* arena, Df2Scratch* df2, const Df2Geometry& g, int selector_vocab);
     } d_{};
 
@@ -163,6 +168,7 @@ private:
         bool prompt, drafting;
         const DraftLayer* lora = nullptr;
         const SlotRow* slots = nullptr;
+        bool tree = false;
     };
     struct Step {
         bool warm = false;
@@ -170,7 +176,7 @@ private:
     };
     model::Result begin(const int32_t* tokens, int n, int64_t pos);
     model::Result launch(Step& step, const std::function<void()>& body);
-    void forward(int rows, int pos, bool prompt, bool head, bool batch = false);
+    void forward(int rows, int pos, bool prompt, bool head, bool batch = false, bool tree = false);
     void layers(Pass p, int first, int end, int rows, int pos, const DraftWeights* draft = nullptr);
     void kda(const Pass& p, const KdaWeights& w, int index, int rows);
     void mla(const Pass& p, const MlaWeights& w, int index, int rows, int pos);
@@ -212,7 +218,7 @@ private:
     SlotRow slot_{};
     BatchInput* slot_stage_ = nullptr;
     kernels::NativeExpertLayout layout_;
-    Step steps_[kDecodeMax + 1], draft_graph_;
+    Step steps_[kDecodeMax + 1], tree_steps_[kDecodeMax + 1], df2_commit_steps_[kDecodeMax + 1], draft_graph_;
     bool cold_ = false;
     int32_t* stage_ = nullptr;
     core::HeadDraws draws_;
@@ -226,8 +232,13 @@ private:
     Df2Control* df2_ctrl_host_ = nullptr;
     int df2_min_pos_ = 0, df2_graph_min_pos_ = 0;
     DraftOutput* draft_output_host_ = nullptr;
-    bool draft_pending_ = false, window_valid_ = false;
-    int window_pos_ = 0, window_T_ = 0, committed_len_ = 0;
+    basalt::kernels::DraftTree* h_dtree_ = nullptr;
+    basalt::kernels::TreeVerifyOut* h_tree_out_ = nullptr;
+    bool tree_on_ = false, has_tree_ = false;
+    bool draft_pending_ = false, window_valid_ = false, window_is_tree_ = false;
+    int window_pos_ = 0, window_T_ = 0, last_tree_T_ = 0, committed_len_ = 0;
+    int output_row_[kWindow]{};
+    basalt::kernels::TreePath last_tree_path_{};
     std::vector<int32_t> token_hist_;
     using Ngram = std::array<int32_t, 4>;
     struct NgramHash {
